@@ -1254,6 +1254,20 @@ public:
     bool CreateQSBAddress(uint160& outQsbId, CScript& outScriptPubKey, int timeout_ms = 0);
 
     /**
+     * Take pending material for a QSB address (created but not yet funded).
+     * Consumes the pending entry.
+     */
+    bool TakeQSBPendingMaterial(const uint160& qsbId,
+                                QSBScriptMaterial& material,
+                                CScript& script);
+
+    /**
+     * Register a funding outpoint for a QSB address: moves pending material
+     * into the spend-side store keyed by the actual funding outpoint.
+     */
+    bool RegisterQSBFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount);
+
+    /**
      * Store QSB material for a funded outpoint.
      */
     void StoreQSBMaterial(const COutPoint& outpoint,

@@ -9,6 +9,16 @@
 #include <string>
 #include <vector>
 
+//! Pinning/round puzzle hash mode. MUST match the lock's hash opcode.
+//! Defined here because both the verifier and the assembler consume it
+//! (the assembler includes this header).
+enum class QSBHashMode {
+    RIPEMD160,     //!< OP_RIPEMD160 (the paper's original spec mode)
+    SHA256,        //!< OP_SHA256  (upstream Config A default)
+    SHA256_DOUBLE, //!< OP_IF OP_SHA256 OP_ENDIF OP_SHA256 (Config D; not
+                   //!< supported by the model-driven round emitter)
+};
+
 /**
  * QSB Local Verifier — Segment 1 of Stage 3 (Morpheus Compute Integration)
  *
@@ -55,18 +65,23 @@ struct QSBVerifyError {
  *
  * Checks:
  *   1. recovered_pubkey is a valid 33-byte compressed public key
- *   2. ripemd160_hash == RIPEMD160(recovered_pubkey)
+ *   2. puzzle_hash == HASH(recovered_pubkey) where HASH is the pinning
+ *      mode's hash (RIPEMD160 for Config Ar; SHA256 for Config A — the
+ *      lock's own opcode must match, per upstream PR#6)
  *   3. The hash satisfies the DER-valid target constraint
  *
  * @param[in]  result          Pinning result from provider
  * @param[in]  scriptcode_midstate  SHA-256 midstate of the fixed script prefix (32 bytes)
+ * @param[in]  hash_mode       Pinning puzzle hash mode (defaults to RIPEMD160
+ *                             for pre-sync callers; Config A uses SHA256)
  * @param[out] error           Populated on failure with detail
  * @return true if the pinning result is valid
  */
 bool VerifyPinningResult(
     const QSBPinningResult& result,
     const std::vector<unsigned char>& scriptcode_midstate,
-    QSBVerifyError& error);
+    QSBVerifyError& error,
+    QSBHashMode hash_mode = QSBHashMode::RIPEMD160);
 
 /**
  * Verify a digest result from a Morpheus provider.
@@ -117,6 +132,9 @@ bool IsValidCompressedPubKey(const std::vector<unsigned char>& pubkey);
  * @return 20-byte RIPEMD160 hash
  */
 std::vector<unsigned char> ComputeRIPEMD160(const std::vector<unsigned char>& data);
+
+//! Plain SHA256 (used for SHA256-mode pinning/digest puzzle verification)
+std::vector<unsigned char> ComputeSHA256(const std::vector<unsigned char>& data);
 
 /**
  * Compute Hash160 (SHA256 + RIPEMD160) of a byte vector.

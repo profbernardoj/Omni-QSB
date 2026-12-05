@@ -213,7 +213,7 @@ bool QSBWallet::VerifyResult(const QSBJob& job, const MorpheusJobResult& result,
 // QSB Output Assembly — Production Implementation
 // ---------------------------------------------------------------------------
 
-bool QSBWallet::AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script)
+bool QSBWallet::AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script, QSBScriptMaterial* out_material)
 {
     // ============================================================
     // PRODUCTION IMPLEMENTATION
@@ -250,6 +250,11 @@ bool QSBWallet::AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script)
     
     // Assemble the full script
     script = QSBScriptAssembler::Assemble(material, config);
+
+    // Hand the exact material used back to the caller (pending-material path).
+    if (out_material) {
+        *out_material = material;
+    }
     
     // Validate the assembled script is reasonable
     // A real QSB script should be ~9,650 bytes for Config A
@@ -285,8 +290,9 @@ bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms
         return false;
     }
 
-    // Assemble the output script (currently stub)
-    if (!AssembleQSBOutput(entry, script)) {
+    // Assemble the output script (production implementation)
+    QSBScriptMaterial material;
+    if (!AssembleQSBOutput(entry, script, &material)) {
         return false;
     }
 
@@ -303,6 +309,47 @@ bool QSBWallet::CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms
     }
 
     qsbId = Hash160(serialized);
+
+    // Keep the material pending until funding registers the outpoint.
+    // `material` is the exact Config-A material the script was built from.
+    PendingMaterial pm;
+    pm.material = material;
+    pm.script = script;
+    m_pending_material[qsbId] = std::move(pm);
+
+    return true;
+}
+
+bool QSBWallet::TakePendingMaterial(const uint160& qsbId,
+                                     QSBScriptMaterial& material,
+                                     CScript& script)
+{
+    auto it = m_pending_material.find(qsbId);
+    if (it == m_pending_material.end()) {
+        return false;
+    }
+    material = std::move(it->second.material);
+    script = std::move(it->second.script);
+    m_pending_material.erase(it);
+    return true;
+}
+
+bool QSBWallet::RegisterFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount)
+{
+    PendingMaterial pm;
+    auto it = m_pending_material.find(qsbId);
+    if (it == m_pending_material.end()) {
+        return false;
+    }
+    pm = std::move(it->second);
+    m_pending_material.erase(it);
+
+    StoredMaterial sm;
+    sm.material = std::move(pm.material);
+    sm.config = QSBConfig::ConfigA();
+    sm.script = std::move(pm.script);
+    sm.amount = amount;
+    m_material_store[outpoint.hash.ToString() + ":" + std::to_string(outpoint.n)] = std::move(sm);
     return true;
 }
 
@@ -315,6 +362,7 @@ static std::string OutpointKey(const COutPoint& op)
     return op.hash.ToString() + ":" + std::to_string(op.n);
 }
 
+// (RegisterFunding uses OutpointKey; see above the spend-side section.)
 void QSBWallet::StoreMaterial(const COutPoint& outpoint,
                                const QSBScriptMaterial& material,
                                const QSBConfig& config,
@@ -376,8 +424,15 @@ bool QSBWallet::CreateQSBSpendTx(const COutPoint& qsbOutpoint,
     params.funding_amount = sm.amount;
 
     // Build the spending transaction
+    std::string buildError;
     outTx = QSBSpendBuilder::BuildSpendTx(
-        sm.material, sm.config, params, destScript, omniPayload);
+        sm.material, sm.config, params, destScript, omniPayload, 5000, &buildError);
+    if (!outTx.vin.empty() && !buildError.empty()) {
+        // BuildSpendTx hit a precondition failure and returned early (vin empty).
+        outError = buildError;
+        outTx = CMutableTransaction();
+        return false;
+    }
 
     return true;
 }

@@ -183,16 +183,28 @@ HORSKeyMaterial QSBPreGenPool::GenerateHORSKeyMaterial(uint64_t seed_entropy, in
         keys.scriptcode_midstate[i] = static_cast<unsigned char>(rng() & 0xFF);
     }
 
-    // Generate dummy signatures (minimal valid DER for pre-gen pool).
+    // Generate dummy signatures (minimal 9-byte DER with SIGHASH_SINGLE
+    // byte 0x03, matching QSBScriptAssembler::GenerateMaterial's encoding).
     // NOTE: Real dummy sigs will come from wallet signing in final assembly
     // (AssembleQSBOutput). These placeholders ensure the key material struct
     // is complete for job building and verification pipeline testing.
+    // r must be an ON-CURSE x-coordinate for pubkey recovery to work
+    // (recovery from a non-curve r always fails); use the verified
+    // on-curve small-r set, cycling with a per-index salted s for uniqueness.
+    static const int kOnCurveSmallR[] = {
+        1, 2, 3, 4, 6, 8, 12, 13, 14, 16, 20, 22, 25, 27, 32, 33, 38, 39,
+        43, 44, 45, 47, 48, 52, 56, 57, 59, 61, 63, 64, 66, 69, 73, 74, 76,
+        77, 81, 82, 83, 85, 88, 89, 90, 91, 95, 97, 102, 104, 106, 107, 110,
+        111, 112, 115, 118, 119, 123, 126
+    };
+    constexpr size_t kNumOnCurve = sizeof(kOnCurveSmallR) / sizeof(kOnCurveSmallR[0]);
     keys.dummy_sigs.reserve(num_keys);
     for (int i = 0; i < num_keys; ++i) {
         std::vector<unsigned char> sig = {
             0x30, 0x06,  // DER sequence, 6 bytes
-            0x02, 0x01, static_cast<unsigned char>((i % 127) + 1),  // R
-            0x02, 0x01, static_cast<unsigned char>(((i * 7) % 127) + 1)  // S
+            0x02, 0x01, static_cast<unsigned char>(kOnCurveSmallR[i % kNumOnCurve]),  // R (on-curve)
+            0x02, 0x01, static_cast<unsigned char>(((i / (int)kNumOnCurve) % 127) + 1),  // S
+            0x03  // SIGHASH_SINGLE bug byte (matches assembler)
         };
         keys.dummy_sigs.push_back(std::move(sig));
     }

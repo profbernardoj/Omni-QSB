@@ -4,8 +4,9 @@
 
 #include <omnicore/qsb/qsb_script_assembler.h>
 
+#include <crypto/ripemd160.h>
+#include <crypto/sha256.h>
 #include <hash.h>
-#include <pubkey.h>
 #include <random.h>
 #include <script/script.h>
 #include <uint256.h>
@@ -27,39 +28,40 @@ std::vector<unsigned char> EncodeMinimalDER(int r_val, int s_val, int sighash_ty
 {
     assert(r_val >= 1 && r_val <= 127);
     assert(s_val >= 1 && s_val <= 127);
-    
+
     std::vector<unsigned char> sig;
     sig.reserve(9);
     sig.push_back(0x30);  // DER sequence
-    sig.push_back(0x06);   // 6 bytes follow
-    sig.push_back(0x02);   // integer tag for r
-    sig.push_back(0x01);   // 1 byte for r
+    sig.push_back(0x06);  // 6 bytes follow
+    sig.push_back(0x02);  // integer tag for r
+    sig.push_back(0x01);  // 1 byte for r
     sig.push_back(static_cast<unsigned char>(r_val));
-    sig.push_back(0x02);   // integer tag for s
-    sig.push_back(0x01);   // 1 byte for s
+    sig.push_back(0x02);  // integer tag for s
+    sig.push_back(0x01);  // 1 byte for s
     sig.push_back(static_cast<unsigned char>(s_val));
     sig.push_back(static_cast<unsigned char>(sighash_type));
-    
+
     return sig;
 }
 
-/**
- * Get valid small r values for minimal DER signatures.
- * These are x-coordinates [1,127] that exist on secp256k1.
- */
-std::vector<int> GetValidSmallRValues()
+// On-curve small r values for secp256k1: r in [1,127] such that
+// y^2 = r^3 + 7 mod P has a solution (computed by upstream
+// _valid_small_r_values() and verified independently via python3 pow()).
+// The previous implementation accepted all of 1..127, including 69 values
+// that are NOT x-coordinates on the curve — recovery from those dummies
+// fails deterministically.
+constexpr int VALID_SMALL_R[] = {
+    1, 2, 3, 4, 6, 8, 12, 13, 14, 16, 20, 22, 25, 27, 32, 33, 38, 39,
+    43, 44, 45, 47, 48, 52, 56, 57, 59, 61, 63, 64, 66, 69, 73, 74, 76,
+    77, 81, 82, 83, 85, 88, 89, 90, 91, 95, 97, 102, 104, 106, 107, 110,
+    111, 112, 115, 118, 119, 123, 126
+};
+constexpr size_t NUM_VALID_SMALL_R = sizeof(VALID_SMALL_R) / sizeof(VALID_SMALL_R[0]);
+
+const int* GetValidSmallRValues(size_t& count)
 {
-    // Generate on first use, cache for subsequent calls
-    static std::vector<int> valid_r;
-    if (valid_r.empty()) {
-        valid_r.reserve(127);
-        for (int r = 1; r <= 127; ++r) {
-            // All values 1-127 are acceptable for dummy signatures
-            // In production, we'd verify they're on the curve
-            valid_r.push_back(r);
-        }
-    }
-    return valid_r;
+    count = NUM_VALID_SMALL_R;
+    return VALID_SMALL_R;
 }
 
 } // anonymous namespace
@@ -74,10 +76,10 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
 {
     QSBScriptMaterial material;
     material.rounds.resize(2);
-    
-    // Get valid small r values for minimal DER signatures
-    const auto& valid_r = GetValidSmallRValues();
-    
+
+    size_t num_valid_r = 0;
+    const int* valid_r = GetValidSmallRValues(num_valid_r);
+
     // Initialize RNG
     std::mt19937_64 rng;
     if (seed_rng) {
@@ -87,7 +89,7 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
         std::seed_seq seed{rd(), rd(), rd(), rd()};
         rng.seed(seed);
     }
-    
+
     // Generate HORS key material for each round
     for (int round = 0; round < 2; ++round) {
         HORSKeyMaterial& keys = material.rounds[round];
@@ -95,7 +97,7 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
         keys.commitments.reserve(config.n);
         keys.preimages.reserve(config.n);
         keys.dummy_sigs.reserve(config.n);
-        
+
         for (int i = 0; i < config.n; ++i) {
             // Generate preimage (32 random bytes)
             std::vector<unsigned char> preimage(32);
@@ -103,23 +105,23 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
                 preimage[j] = static_cast<unsigned char>(rng() & 0xFF);
             }
             keys.preimages.push_back(preimage);
-            
+
             // Compute commitment: Hash160(preimage) = RIPEMD160(SHA256(preimage))
             uint160 commitment = Hash160(preimage);
             std::vector<unsigned char> commitment_bytes(commitment.begin(), commitment.end());
             keys.commitments.push_back(std::move(commitment_bytes));
-            
-            // Generate dummy signature (minimal 9-byte DER)
-            // Use unique (r, s) pairs per round+index
-            // SIGHASH_SINGLE bug (0x03) for dummy signatures
-            // Match Python: r cycles through valid_r, s increments when r wraps
+
+            // Generate dummy signature (minimal 9-byte DER).
+            // Use unique (r, s) pairs per round+index, cycling through the
+            // ON-CURVE small r values only. Match upstream: r cycles through
+            // valid_r, s increments when r wraps.
             int pair_idx = i + round * config.n;
-            int r_val = valid_r[pair_idx % valid_r.size()];
-            int s_val = 1 + (pair_idx / (int)valid_r.size()) % 127;
-            
+            int r_val = valid_r[pair_idx % num_valid_r];
+            int s_val = 1 + (pair_idx / (int)num_valid_r) % 127;
+
             keys.dummy_sigs.push_back(EncodeMinimalDER(r_val, s_val, 0x03));
         }
-        
+
         // Generate scriptcode_midstate (random 32 bytes)
         // In production, this is computed from the actual transaction
         keys.scriptcode_midstate.resize(32);
@@ -127,29 +129,25 @@ QSBScriptMaterial QSBScriptAssembler::GenerateMaterial(
             keys.scriptcode_midstate[j] = static_cast<unsigned char>(rng() & 0xFF);
         }
     }
-    
+
     // Generate pinning signature (9-byte minimal DER with SIGHASH_ALL)
-    int pin_r = valid_r[0];
-    material.pin_sig = EncodeMinimalDER(pin_r, 42, 0x01);
-    
+    material.pin_sig = EncodeMinimalDER(valid_r[0], 42, 0x01);
+
     // Generate round signatures
-    int r1_val = valid_r[1 % valid_r.size()];
-    int r2_val = valid_r[2 % valid_r.size()];
-    
-    material.sig_r1 = EncodeMinimalDER(r1_val, 99, 0x01);
-    material.sig_r2 = EncodeMinimalDER(r2_val, 100, 0x01);
-    
+    material.sig_r1 = EncodeMinimalDER(valid_r[1 % num_valid_r], 99, 0x01);
+    material.sig_r2 = EncodeMinimalDER(valid_r[2 % num_valid_r], 100, 0x01);
+
     // Initialize r/s/k values for GPU search
-    material.pin_r = uint256S(std::to_string(pin_r));
+    material.pin_r = uint256S(std::to_string(valid_r[0]));
     material.pin_s = uint256S("42");
     material.pin_k = GetRandHash();
-    material.r1_r = uint256S(std::to_string(r1_val));
+    material.r1_r = uint256S(std::to_string(valid_r[1 % num_valid_r]));
     material.r1_s = uint256S("99");
     material.r1_k = GetRandHash();
-    material.r2_r = uint256S(std::to_string(r2_val));
+    material.r2_r = uint256S(std::to_string(valid_r[2 % num_valid_r]));
     material.r2_s = uint256S("100");
     material.r2_k = GetRandHash();
-    
+
     return material;
 }
 
@@ -157,221 +155,366 @@ CScript QSBScriptAssembler::Assemble(
     const QSBScriptMaterial& material,
     const QSBConfig& config)
 {
+    assert(QSBConfig::IsSingleHash(config.hash_mode) &&
+           "sha256_double is not supported by the model-driven emitter");
+
     CScript script;
-    
+    QSBStackModel model;
+
+    // Full witness (bottom..top): round-2 block, round-1 block, pin key_puzzle,
+    // pin key_nonce — seeded in the model BEFORE any script bytes are emitted,
+    // exactly like upstream build_full_script.
+    for (int seed_round : {1, 0}) {
+        int t_total = config.RoundTotal(seed_round);
+        int t_signed = (seed_round == 0) ? config.t1_signed : config.t2_signed;
+        model.Push(StackToken(TokenKind::WITNESS_KP, seed_round, -1));
+        model.Push(StackToken(TokenKind::WITNESS_KN, seed_round, -1));
+        for (int j = t_total - 1; j >= 0; --j) {
+            model.Push(StackToken(TokenKind::WITNESS_PUB, seed_round, j));
+        }
+        for (int j = t_signed - 1; j >= 0; --j) {
+            model.Push(StackToken(TokenKind::WITNESS_PRE, seed_round, j));
+        }
+        for (int j = t_total - 1; j >= 0; --j) {
+            model.Push(StackToken(TokenKind::WITNESS_IDX, seed_round, j));
+        }
+    }
+    model.Push(StackToken(TokenKind::PIN_KP, -1, -1));
+    model.Push(StackToken(TokenKind::PIN_KN, -1, -1));
+
     // ========================================================================
-    // PINNING SECTION (5 ops)
+    // PINNING SECTION
     // ========================================================================
-    // <sig1_pin> OP_OVER OP_CHECKSIGVERIFY OP_RIPEMD160 OP_SWAP OP_CHECKSIGVERIFY
-    // 
-    // Witness provides: <key2_pin> <key1_pin> (key1 on top)
-    // Chain: sig1 → key1 → CHECKSIG (binds to tx)
-    //        RIPEMD160(key1) → sig2 → key2 → CHECKSIG (proves valid DER)
-    
-    script << material.pin_sig;
-    script << OP_OVER;
-    script << OP_CHECKSIGVERIFY;
-    script << OP_RIPEMD160;
-    script << OP_SWAP;
-    script << OP_CHECKSIGVERIFY;
-    
+    BuildPinningSection(script, model, material.pin_sig, config.hash_mode);
+
     // ========================================================================
-    // ROUND 1
+    // ROUND 1 — non-terminal: ends in OP_CHECKMULTISIGVERIFY (PR#7)
     // ========================================================================
-    BuildRoundSection(script, material.rounds[0], material.sig_r1, material.sig_r2,
-                      0, config.t1_signed, config.t1_bonus, config.n);
-    
+    BuildRoundSection(script, model, material.rounds[0], material.sig_r1,
+                      0, config, /*terminal=*/false);
+
     // ========================================================================
-    // ROUND 2
+    // ROUND 2 — terminal: ends in OP_CHECKMULTISIG
     // ========================================================================
-    // For final round, there's no next_sig_r (puzzle goes to final CHECKMULTISIG)
-    std::vector<unsigned char> empty_sig;
-    BuildRoundSection(script, material.rounds[1], material.sig_r2, empty_sig,
-                      1, config.t2_signed, config.t2_bonus, config.n);
-    
+    BuildRoundSection(script, model, material.rounds[1], material.sig_r2,
+                      1, config, /*terminal=*/true);
+
     return script;
 }
 
-void QSBScriptAssembler::BuildRoundSection(
+void QSBScriptAssembler::BuildPinningSection(
     CScript& script,
+    QSBStackModel& model,
+    const std::vector<unsigned char>& pin_sig,
+    QSBHashMode hash_mode)
+{
+    assert(QSBConfig::IsSingleHash(hash_mode) &&
+           "sha256_double pinning is not supported by the model-driven emitter");
+
+    // Upstream build_pinning_script (single-hash modes):
+    //   <sig_nonce> OP_OVER OP_CHECKSIGVERIFY <hashop> OP_SWAP OP_CHECKSIGVERIFY
+    // Stack after: key_puzzle key_nonce (key_nonce on top).
+    // Model: pin_kp, pin_kn already pushed by Assemble.
+    script << pin_sig;
+    script << OP_OVER;
+    script << OP_CHECKSIGVERIFY;
+    script << (hash_mode == QSBHashMode::RIPEMD160 ? OP_RIPEMD160 : OP_SHA256);
+    script << OP_SWAP;
+    script << OP_CHECKSIGVERIFY;
+
+    // Stack effect: consumes key_puzzle and key_nonce, leaves nothing
+    // (upstream _model_pinning pops both).
+    model.Pop(2);
+}
+
+std::vector<int> QSBScriptAssembler::BuildRoundSection(
+    CScript& script,
+    QSBStackModel& model,
     const HORSKeyMaterial& round_keys,
     const std::vector<unsigned char>& sig_r,
-    const std::vector<unsigned char>& /* next_sig_r */,
     int round_idx,
-    int t_signed,
-    int t_bonus,
-    int n)
+    const QSBConfig& config,
+    bool terminal)
 {
-    int t_total = t_signed + t_bonus;
-    
+    const int R = round_idx;
+    const int t_signed = (R == 0) ? config.t1_signed : config.t2_signed;
+    const int t_total = (R == 0) ? config.T1Total() : config.T2Total();
+
+    // Canonical identity subset: slot i consumes pool index i. The LOCKING
+    // script is target-independent (upstream _canonical_subset note); only
+    // the WITNESS index values depend on the targets, so Assemble uses the
+    // identity subset and ComputeWitnessIndices replays with the caller's
+    // real selections.
+    std::vector<int> subset;
+    subset.reserve(static_cast<size_t>(t_total));
+    for (int i = 0; i < t_total; ++i) subset.push_back(i);
+
+    return BuildRoundSectionWithSubset(
+        script, model, round_keys, sig_r, round_idx, config, terminal, subset);
+}
+
+std::vector<int> QSBScriptAssembler::BuildRoundSectionWithSubset(
+    CScript& script,
+    QSBStackModel& model,
+    const HORSKeyMaterial& round_keys,
+    const std::vector<unsigned char>& sig_r,
+    int round_idx,
+    const QSBConfig& config,
+    bool terminal,
+    const std::vector<int>& subset)
+{
+    const int R = round_idx;
+    const int n = config.n;
+    const int t_signed = (R == 0) ? config.t1_signed : config.t2_signed;
+    const int t_bonus = (R == 0) ? config.t1_bonus : config.t2_bonus;
+    const int t_total = t_signed + t_bonus;
+    assert((int)subset.size() == t_total);
+
+    const std::vector<std::vector<unsigned char>>& commitments = round_keys.commitments;
+    const std::vector<std::vector<unsigned char>>* dummy_ptr = nullptr;
+    if (!round_keys.dummy_sigs.empty()) {
+        dummy_ptr = &round_keys.dummy_sigs;
+    }
+
     // ========================================================================
-    // HORS COMMITMENTS (n × 20 bytes)
+    // HORS COMMITMENTS (n x 20 bytes), pushed in reverse pool order
     // ========================================================================
-    // Push in reverse order: H(pre_{n-1}), ..., H(pre_0)
-    // After execution, stack has commit_0 on top, commit_{n-1} at bottom.
-    
-    for (int i = n - 1; i >= 0; --i) {
-        if (i < (int)round_keys.commitments.size()) {
-            script << round_keys.commitments[i];
+    for (int p = n - 1; p >= 0; --p) {
+        if (p < (int)commitments.size() && commitments[p].size() == 20) {
+            script << commitments[p];
         } else {
             script << std::vector<unsigned char>(20, 0);
         }
+        model.Push(StackToken(TokenKind::COMMITMENT, R, p));
     }
-    
+
     // ========================================================================
-    // DUMMY SIGNATURES (n × 9 bytes)
+    // DUMMY SIGNATURES (n x 9 bytes), pushed in reverse pool order
     // ========================================================================
-    // Push in reverse order: dsig_{n-1}, ..., dsig_0
-    // After execution, dsig_0 is on top, dsig_{n-1} at bottom (above commitments).
-    
-    for (int i = n - 1; i >= 0; --i) {
-        if (i < (int)round_keys.dummy_sigs.size()) {
-            script << round_keys.dummy_sigs[i];
+    for (int p = n - 1; p >= 0; --p) {
+        if (dummy_ptr && p < (int)dummy_ptr->size() && (*dummy_ptr)[p].size() == 9) {
+            script << (*dummy_ptr)[p];
         } else {
             script << EncodeMinimalDER(1, 1, 0x03);
         }
+        model.Push(StackToken(TokenKind::DUMMY, R, p));
     }
-    
+
     // ========================================================================
-    // OP_0 (CHECKMULTISIG off-by-one dummy)
+    // OP_0 (CHECKMULTISIG off-by-one dummy) + sig_nonce
     // ========================================================================
     script << OP_0;
-    
-    // ========================================================================
-    // sig_nonce (hardcoded round signature, SIGHASH_ALL)
-    // ========================================================================
-    // Gets removed by FindAndDelete during sighash computation.
+    model.Push(StackToken(TokenKind::ZERO, R, -1));
+
     script << sig_r;
-    
+    model.Push(StackToken(TokenKind::SIGNONCE, R, -1));
+
+    std::vector<int> idxvals;
+    idxvals.reserve(static_cast<size_t>(t_total));
+
     // ========================================================================
-    // SIGNED SELECTIONS  (Python: 12 ops each)
+    // SIGNED SELECTIONS (9 opcodes each) — model-derived positions
     // ========================================================================
-    // Per selection i (i = 0 .. t_signed-1):
-    //
-    //   push_number(idx_pos)        # witness index position
-    //   OP_ROLL                     # move index to top
-    //   push_number(sanitize)       # max valid index
-    //   OP_MIN                      # clamp
-    //   OP_DUP                      # copy: one for commitment lookup, one stays
-    //   push_number(n+1)            # offset to commitment area
-    //   OP_ADD                      # = commitment stack pos
-    //   OP_ROLL                     # roll commitment to top
-    //   push_number(preimage_pos)   # witness preimage position
-    //   OP_ROLL                     # roll preimage to top
-    //   OP_HASH160                  # H(preimage)
-    //   OP_EQUALVERIFY              # verify H(preimage) == commitment
-    //   OP_ROLL                     # leftover index → roll dummy sig
-    //
-    // Position formulas from Python build_round_script:
-    //   idx_pos      = 2*n + 1 - i
-    //   sanitize     = n - i
-    //   preimage_pos = 2*n + 1 + t_total - 2*i
-    //   (final OP_ROLL is bare — uses the DUP'd index already on stack)
-    
     for (int i = 0; i < t_signed; ++i) {
-        int idx_pos      = 2 * n + 1 - i;
-        int sanitize     = n - i;
-        int preimage_pos = 2 * n + 1 + t_total - 2 * i;
-        
-        PushNumber(script, idx_pos);        // 1
-        script << OP_ROLL;                   // 2
-        PushNumber(script, sanitize);        // 3
-        script << OP_MIN;                    // 4
-        script << OP_DUP;                    // 5
-        PushNumber(script, n + 1);           // 6
-        script << OP_ADD;                    // 7
-        script << OP_ROLL;                   // 8  (rolls commitment)
-        PushNumber(script, preimage_pos);    // 9
-        script << OP_ROLL;                   // 10 (rolls preimage)
-        script << OP_HASH160;                // 11
-        script << OP_EQUALVERIFY;            // 12 (verify)
-        script << OP_ROLL;                   // 13 (bare — DUP'd index rolls dummy sig)
-    }
-    
-    // ========================================================================
-    // BONUS SELECTIONS  (Python: 5 ops each)
-    // ========================================================================
-    // Per bonus j (j = t_signed .. t_total-1):
-    //
-    //   push_number(idx_pos)    # witness index position
-    //   OP_ROLL                 # move index to top
-    //   push_number(sanitize)   # max valid index
-    //   OP_MIN                  # clamp
-    //   OP_ROLL                 # bare — clamped index rolls dummy sig
-    //
-    // Position formulas from Python:
-    //   idx_pos  = 2*n + 1 - j
-    //   sanitize = n - j
-    
-    for (int b = 0; b < t_bonus; ++b) {
-        int j        = t_signed + b;
-        int idx_pos  = 2 * n + 1 - j;
-        int sanitize = n - j;
-        
-        PushNumber(script, idx_pos);   // 1
-        script << OP_ROLL;              // 2
-        PushNumber(script, sanitize);   // 3
-        script << OP_MIN;               // 4
-        script << OP_ROLL;              // 5 (bare — rolls dummy sig)
-    }
-    
-    // ========================================================================
-    // PUZZLE SECTION
-    // ========================================================================
-    // Rolls key_nonce from the witness, DUPs it, hashes one copy with RIPEMD160
-    // to produce a "sig_puzzle", then verifies sig_puzzle against a pubkey.
-    //
-    // Python:
-    //   puzzle_pos = 2*n + 2
-    //   push_number(puzzle_pos) OP_ROLL   # roll key_nonce
-    //   OP_DUP                            # copy: one for RIPEMD160, one stays
-    //   OP_RIPEMD160                      # → sig_puzzle
-    //   push_number(puzzle_pos) OP_ROLL   # roll key_puzzle from witness
-    //   OP_CHECKSIGVERIFY                 # verify(sig_puzzle, key_puzzle)
-    
-    int puzzle_pos = 2 * n + 2;
-    PushNumber(script, puzzle_pos);
-    script << OP_ROLL;
-    script << OP_DUP;
-    script << OP_RIPEMD160;
-    PushNumber(script, puzzle_pos);
-    script << OP_ROLL;
-    script << OP_CHECKSIGVERIFY;
-    
-    // ========================================================================
-    // CHECKMULTISIG  m-of-m  (m = t_total + 1)
-    // ========================================================================
-    // Python:
-    //   push_number(m)
-    //   OP_2 OP_ROLL            # roll something into position
-    //   for j in range(t_total):
-    //       push_number(cms_roll_pos) OP_ROLL
-    //   push_number(m)
-    //   OP_CHECKMULTISIG
-    //
-    // cms_roll_pos = 2*n + 3
-    
-    int m            = t_total + 1;
-    int cms_roll_pos = 2 * n + 3;
-    
-    PushNumber(script, m);
-    script << static_cast<opcodetype>(OP_1 + 2 - 1);  // OP_2
-    script << OP_ROLL;
-    
-    for (int j = 0; j < t_total; ++j) {
-        PushNumber(script, cms_roll_pos);
+        const int tgt = subset[i];
+
+        // push_number(idx_pos) OP_ROLL: bring this round's i-th index token
+        // to the top, pop the count, and re-push as ('iv', R, i).
+        int A = model.Depth(StackToken(TokenKind::WITNESS_IDX, R, i));
+        model.Roll(A); model.Pop(1); model.Push(StackToken(TokenKind::IV, R, i));
+        PushNumber(script, A);
+        script << OP_ROLL;
+
+        // push_number(san) OP_MIN: clamp against the deepest remaining dummy.
+        int san = model.DeepestDummy(R);
+        PushNumber(script, san);
+        script << OP_MIN;
+
+        // OP_DUP: one copy for the commitment lookup, one stays.
+        script << OP_DUP;
+
+        // push_number(gap) OP_ADD OP_ROLL: roll the commitment for tgt to
+        // the top. gap = depth(commitment target) - depth(dummy target),
+        // both measured AFTER the DUP.
+        model.Pop(1);
+        int dc = model.Depth(StackToken(TokenKind::COMMITMENT, R, tgt));
+        model.Roll(dc);
+        int D = model.Depth(StackToken(TokenKind::WITNESS_PRE, R, i));
+        model.Roll(D);
+        model.Pop(2);  // OP_HASH160 + OP_EQUALVERIFY
+        model.Pop(1);
+        int dd = model.Depth(StackToken(TokenKind::DUMMY, R, tgt));
+        model.Roll(dd);
+        int gap = dc - dd;
+        idxvals.push_back(dd);
+
+        PushNumber(script, gap);
+        script << OP_ADD << OP_ROLL;
+
+        // push_number(preimage_pos) OP_ROLL: roll the preimage to the top.
+        // D was measured after the commitment roll; emit its value.
+        PushNumber(script, D);
+        script << OP_ROLL;
+
+        // OP_HASH160 OP_EQUALVERIFY: verify H(preimage) == commitment.
+        script << OP_HASH160 << OP_EQUALVERIFY;
+
+        // OP_ROLL: the DUP'd index rolls the dummy sig into position.
         script << OP_ROLL;
     }
-    
-    PushNumber(script, m);
-    script << OP_CHECKMULTISIG;
+
+    // ========================================================================
+    // BONUS SELECTIONS (3 opcodes each) — model-derived positions
+    // ========================================================================
+    for (int bi = 0; bi < t_bonus; ++bi) {
+        const int j = t_signed + bi;
+        const int tgt = subset[j];
+
+        int A = model.Depth(StackToken(TokenKind::WITNESS_IDX, R, j));
+        model.Roll(A); model.Pop(1); model.Push(StackToken(TokenKind::IV, R, j));
+        PushNumber(script, A);
+        script << OP_ROLL;
+
+        int san = model.DeepestDummy(R);
+        PushNumber(script, san);
+        script << OP_MIN;
+
+        model.Pop(1);
+        int dd = model.Depth(StackToken(TokenKind::DUMMY, R, tgt));
+        model.Roll(dd);
+        idxvals.push_back(dd);
+        script << OP_ROLL;
+    }
+
+    // ========================================================================
+    // PUZZLE: ROLL key_nonce, DUP, <hashop>, ROLL key_puzzle, CHECKSIGVERIFY
+    // ========================================================================
+    int pk = model.Depth(StackToken(TokenKind::WITNESS_KN, R, -1));
+    model.Roll(pk); model.Push(StackToken(TokenKind::WITNESS_KN, R, -1)); model.Pop(1);
+    model.Push(StackToken(TokenKind::SP, R, -1));
+    PushNumber(script, pk);
+    script << OP_ROLL;
+    script << OP_DUP;
+    script << (config.hash_mode == QSBHashMode::RIPEMD160 ? OP_RIPEMD160 : OP_SHA256);
+
+    int pp = model.Depth(StackToken(TokenKind::WITNESS_KP, R, -1));
+    model.Roll(pp); model.Pop(2);
+    PushNumber(script, pp);
+    script << OP_ROLL;
+    script << OP_CHECKSIGVERIFY;
+
+    // ========================================================================
+    // CHECKMULTISIG (VERIFY) (t_total+1)-of-(t_total+1)
+    // ========================================================================
+    // Pubkeys = t_total dummy pubs + key_nonce, rolled so their order matches
+    // the gathered dummy-sig order (key_nonce first, then pub 0..t_total-1).
+    int mval = t_total + 1;
+    PushNumber(script, mval);
+    model.Push(StackToken(TokenKind::CMS_M, R, -1));
+
+    std::vector<StackToken> cms_tokens;
+    cms_tokens.push_back(StackToken(TokenKind::WITNESS_KN, R, -1));
+    for (int j = 0; j < t_total; ++j) {
+        cms_tokens.push_back(StackToken(TokenKind::WITNESS_PUB, R, j));
+    }
+    for (const StackToken& tok : cms_tokens) {
+        int d = model.Depth(tok);
+        model.Roll(d);
+        PushNumber(script, d);
+        script << OP_ROLL;
+    }
+
+    PushNumber(script, mval);
+    model.Push(StackToken(TokenKind::CMS_N, R, -1));
+
+    // Legacy consensus only checks the TOP stack item at script end, so a
+    // non-terminal round must end in OP_CHECKMULTISIGVERIFY or its result is
+    // buried under the next round and never enforced (upstream PR#7).
+    script << (terminal ? OP_CHECKMULTISIG : OP_CHECKMULTISIGVERIFY);
+
+    // CHECKMULTISIG(VERIFY) pops: N-value + N pubkeys + M-value + M sigs + dummy
+    model.Pop(2 * (t_total + 1) + 3);
+    // Only plain CHECKMULTISIG leaves a result; not pushing it here is what
+    // re-threads every downstream OP_ROLL depth.
+    if (terminal) {
+        model.Push(StackToken(TokenKind::CMS_RESULT, R, -1));
+    }
+
+    return idxvals;
+}
+
+std::map<int, std::vector<int>> QSBScriptAssembler::ComputeWitnessIndices(
+    const QSBConfig& config,
+    const std::map<int, std::vector<int>>& subsets)
+{
+    assert(QSBConfig::IsSingleHash(config.hash_mode) &&
+           "sha256_double is not supported by the model-driven emitter");
+
+    QSBScriptMaterial probe_material;
+    // Build minimal valid material shells for the model replay; the model
+    // only needs the commitment/dummy array SHAPES, not real values.
+    probe_material.rounds.resize(2);
+    for (int r = 0; r < 2; ++r) {
+        probe_material.rounds[r].num_keys = config.n;
+        probe_material.rounds[r].commitments.assign(
+            static_cast<size_t>(config.n), std::vector<unsigned char>(20, 0));
+        probe_material.rounds[r].dummy_sigs.assign(
+            static_cast<size_t>(config.n), std::vector<unsigned char>(9, 0));
+    }
+    probe_material.pin_sig.assign(9, 0);
+    probe_material.sig_r1.assign(9, 0);
+    probe_material.sig_r2.assign(9, 0);
+
+    QSBStackModel model;
+    // Same witness seeding as Assemble.
+    for (int seed_round : {1, 0}) {
+        int t_total = config.RoundTotal(seed_round);
+        int t_signed = (seed_round == 0) ? config.t1_signed : config.t2_signed;
+        model.Push(StackToken(TokenKind::WITNESS_KP, seed_round, -1));
+        model.Push(StackToken(TokenKind::WITNESS_KN, seed_round, -1));
+        for (int j = t_total - 1; j >= 0; --j) {
+            model.Push(StackToken(TokenKind::WITNESS_PUB, seed_round, j));
+        }
+        for (int j = t_signed - 1; j >= 0; --j) {
+            model.Push(StackToken(TokenKind::WITNESS_PRE, seed_round, j));
+        }
+        for (int j = t_total - 1; j >= 0; --j) {
+            model.Push(StackToken(TokenKind::WITNESS_IDX, seed_round, j));
+        }
+    }
+    model.Push(StackToken(TokenKind::PIN_KP, -1, -1));
+    model.Push(StackToken(TokenKind::PIN_KN, -1, -1));
+
+    CScript probe;
+    BuildPinningSection(probe, model, probe_material.pin_sig, config.hash_mode);
+
+    std::map<int, std::vector<int>> out;
+    const std::vector<int>& r1 = subsets.count(0) ? subsets.at(0) : std::vector<int>();
+    const std::vector<int>& r2 = subsets.count(1) ? subsets.at(1) : std::vector<int>();
+
+    // Replay each round with the CALLER'S subset. Witness index values depend
+    // on which pool dummies get consumed (their depths differ), so the
+    // caller's targets must be used during the model replay — remapping
+    // canonical-slot idxvals is not equivalent.
+    {
+        QSBStackModel m = model;
+        out[0] = BuildRoundSectionWithSubset(
+            probe, m, probe_material.rounds[0], probe_material.sig_r1,
+            0, config, /*terminal=*/false, r1);
+    }
+    {
+        out[1] = BuildRoundSectionWithSubset(
+            probe, model, probe_material.rounds[1], probe_material.sig_r2,
+            1, config, /*terminal=*/true, r2);
+    }
+
+    return out;
 }
 
 CScript& QSBScriptAssembler::PushData(CScript& script, const std::vector<unsigned char>& data)
 {
-    // Bitcoin script push encoding
     size_t len = data.size();
-    
+
     if (len <= 75) {
         script << static_cast<opcodetype>(len);
     } else if (len <= 255) {
@@ -388,7 +531,7 @@ CScript& QSBScriptAssembler::PushData(CScript& script, const std::vector<unsigne
         script << static_cast<unsigned char>((len >> 16) & 0xFF);
         script << static_cast<unsigned char>((len >> 24) & 0xFF);
     }
-    
+
     script << data;
     return script;
 }
@@ -400,8 +543,24 @@ CScript& QSBScriptAssembler::PushNumber(CScript& script, int n)
     } else if (n >= 1 && n <= 16) {
         script << static_cast<opcodetype>(OP_1 + n - 1);
     } else {
-        // Let CScript encode it (handles negatives and large numbers)
+        // CScriptNum encoding (handles negatives and large numbers)
         script << n;
     }
     return script;
+}
+
+int QSBScriptAssembler::CountOpcodes(const CScript& script)
+{
+    // Match Bitcoin Core's opcode-budget rule: every non-push opcode >= OP_16
+    // counts. OP_PUSHDATA1/2/4 do NOT count (they are push plumbing).
+    int count = 0;
+    auto it = script.begin();
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    while (script.GetOp(it, opcode, data)) {
+        if (opcode >= OP_16 && opcode <= OP_NOP10) {
+            ++count;
+        }
+    }
+    return count;
 }

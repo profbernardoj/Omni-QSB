@@ -109,13 +109,18 @@ static bool MatchQSBBare(const CScript& scriptPubKey, std::vector<std::vector<un
         return false;
     }
 
-    // Scan for pinning section fingerprint within first 200 bytes
-    static const unsigned char PIN_PATTERN[] = { 0x78, 0xad, 0xa6, 0x7c, 0xad };
+    // Scan for pinning section fingerprint within first 200 bytes.
+    // Pinning layout: OP_OVER OP_CHECKSIGVERIFY <hashop> OP_SWAP OP_CHECKSIGVERIFY
+    // where <hashop> is OP_RIPEMD160 (0xa6) or OP_SHA256 (0xa8) per the
+    // script's hash mode (post-PR#7 Config A uses SHA256).
+    static const unsigned char PIN_PATTERN_RIPEMD[] = { 0x78, 0xad, 0xa6, 0x7c, 0xad };
+    static const unsigned char PIN_PATTERN_SHA256[] = { 0x78, 0xad, 0xa8, 0x7c, 0xad };
     bool found = false;
     size_t pinEnd = 0;
     size_t limit = std::min<size_t>(scriptPubKey.size(), 200);
     for (size_t i = 0; i + 5 <= limit; ++i) {
-        if (memcmp(&scriptPubKey[i], PIN_PATTERN, 5) == 0) {
+        if (memcmp(&scriptPubKey[i], PIN_PATTERN_RIPEMD, 5) == 0
+            || memcmp(&scriptPubKey[i], PIN_PATTERN_SHA256, 5) == 0) {
             found = true;
             pinEnd = i + 5;
             break;

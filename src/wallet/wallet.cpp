@@ -4204,6 +4204,13 @@ void CWallet::postInitProcess()
 
     // Update wallet transactions with current mempool transactions.
     chain().requestMempoolTransactions(*this);
+
+    // Start the QSB pre-generation pool now that the wallet is fully loaded.
+    // StartQSBPool is idempotent (creates QSBWallet once, Initialize() is
+    // re-entrant). This is the documented auto-start hook that RPCs assume
+    // ("the pool starts automatically when wallet loads") — nothing else
+    // calls it in the daemon path.
+    StartQSBPool();
 }
 
 bool CWallet::BackupWallet(const std::string& strDest) const
@@ -4515,6 +4522,20 @@ void CWallet::StoreQSBMaterial(const COutPoint& outpoint,
 {
     if (!m_qsbWallet) return;
     static_cast<QSBWallet*>(m_qsbWallet)->StoreMaterial(outpoint, material, config, script, amount);
+}
+
+bool CWallet::TakeQSBPendingMaterial(const uint160& qsbId,
+                                      QSBScriptMaterial& material,
+                                      CScript& script)
+{
+    if (!m_qsbWallet) return false;
+    return static_cast<QSBWallet*>(m_qsbWallet)->TakePendingMaterial(qsbId, material, script);
+}
+
+bool CWallet::RegisterQSBFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount)
+{
+    if (!m_qsbWallet) return false;
+    return static_cast<QSBWallet*>(m_qsbWallet)->RegisterFunding(qsbId, outpoint, amount);
 }
 
 bool CWallet::CreateQSBSpendTx(const COutPoint& qsbOutpoint,

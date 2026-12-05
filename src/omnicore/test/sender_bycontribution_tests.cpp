@@ -21,6 +21,13 @@
 
 #include <boost/test/unit_test.hpp>
 
+// C++17 removed std::random_shuffle; shuffled tests use this counter as a
+// deterministic seed source (each call site gets a distinct fixed seed).
+static int rng_counter = 0;
+
+#include <algorithm>
+#include <random>
+
 using namespace mastercore;
 
 BOOST_FIXTURE_TEST_SUITE(omnicore_sender_bycontribution_tests, BasicTestingSetup)
@@ -87,7 +94,7 @@ BOOST_AUTO_TEST_CASE(p2pkh_contribution_by_sum_test)
     std::string strExpected("16X6UDz6dMkVAAkWdY6HKe85o6EVAbzDtn");
 
     for (int i = 0; i < 10; ++i) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));
@@ -113,7 +120,7 @@ BOOST_AUTO_TEST_CASE(p2pkh_contribution_by_total_sum_test)
     std::string strExpected("1CE8bBr1dYZRMnpmyYsFEoexa1YoPz2mfB");
 
     for (int i = 0; i < 10; ++i) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));
@@ -144,7 +151,7 @@ BOOST_AUTO_TEST_CASE(p2pkh_contribution_by_sum_order_test)
     std::string strExpected("1471EHpnJ62MDxLw96dKcNT8sWPEbHrAUe");
 
     for (int i = 0; i < 10; ++i) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));
@@ -171,7 +178,7 @@ BOOST_AUTO_TEST_CASE(p2sh_contribution_by_sum_test)
     std::string strExpected("3KYen723gbjhJU69j8jRhZU6fDw8iVVWKy");
 
     for (int i = 0; i < 10; ++i) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));
@@ -199,7 +206,7 @@ BOOST_AUTO_TEST_CASE(p2sh_contribution_by_total_sum_test)
     std::string strExpected("3CD1QW6fjgTwKq3Pj97nty28WZAVkziNom");
 
     for (int i = 0; i < 10; ++i) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));
@@ -230,7 +237,7 @@ BOOST_AUTO_TEST_CASE(p2sh_contribution_by_sum_order_test)
     std::string strExpected("32LUY4obZmFGFVtJTs4o1qk4dxo1bYq9s8");
 
     for (int i = 0; i < 10; ++i) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));
@@ -262,7 +269,7 @@ BOOST_AUTO_TEST_CASE(sender_selection_string_based_test)
     std::string strExpected("18d49BjkbBCoK659fuktKjB3HugxK9NbpW");
 
     for (int i = 0; i < 24; ++i) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));
@@ -415,7 +422,7 @@ void shuffleAndCheck(std::vector<CTxOut>& vouts, unsigned nRounds)
     BOOST_CHECK(GetSenderByContribution(vouts, strSenderFirst));
 
     for (unsigned j = 0; j < nRounds; ++j) {
-        std::random_shuffle(vouts.begin(), vouts.end(), GetRandInt);
+        std::shuffle(vouts.begin(), vouts.end(), std::mt19937(rng_counter++));
 
         std::string strSender;
         BOOST_CHECK(GetSenderByContribution(vouts, strSender));

@@ -17,6 +17,7 @@
 
 #include <stdint.h>
 #include <algorithm>
+#include <random>
 #include <limits>
 #include <vector>
 
@@ -118,7 +119,9 @@ BOOST_AUTO_TEST_CASE(valid_arbitrary_output_number_class_b)
         txOutputs.push_back(PayToPubKeyHash_Exodus());
     }
 
-    std::random_shuffle(txOutputs.begin(), txOutputs.end());
+    // C++17 removed std::random_shuffle; use std::shuffle with a fixed-seed
+    // engine for deterministic test behavior.
+    std::shuffle(txOutputs.begin(), txOutputs.end(), std::mt19937(0x0FE11));
 
     CTransaction dummyTx = TxClassB(txInputs, txOutputs);
     BOOST_CHECK_EQUAL(dummyTx.vout.size(), nOutputs);

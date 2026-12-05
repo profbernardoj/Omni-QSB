@@ -14,6 +14,7 @@
 #include <uint256.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -53,12 +54,13 @@ struct QSBSpendParams {
 struct QSBRoundRecovery {
     std::vector<unsigned char> key_nonce;       //!< Compressed pubkey recovered from sig_nonce
     std::vector<unsigned char> key_puzzle;      //!< Compressed pubkey recovered from sig_puzzle
-    std::vector<unsigned char> sig_puzzle;      //!< RIPEMD160(key_nonce) — used as signature
-    std::vector<std::vector<unsigned char>> dummy_pubkeys;  //!< Recovered from dummy sigs (z=1)
+    std::vector<unsigned char> sig_puzzle;      //!< puzzle_hash(key_nonce) per config hash_mode — used as signature
+    std::vector<std::vector<unsigned char>> dummy_pubkeys;  //!< Recovered from dummy sigs (z = 2^248 bug)
     std::vector<std::vector<unsigned char>> preimages;      //!< HORS preimages for signed indices
     std::vector<int> subset;                    //!< All selected indices
     std::vector<int> signed_indices;            //!< Indices with HORS verification
     std::vector<int> bonus_indices;             //!< Bonus indices (no HORS check)
+    std::vector<int> witness_indices;           //!< Model-derived dummy depths to push (NOT raw pool indices)
 };
 
 //! Complete spending solution
@@ -66,7 +68,7 @@ struct QSBSpendSolution {
     uint32_t locktime;
     std::vector<unsigned char> pin_key_nonce;   //!< Pinning key_nonce
     std::vector<unsigned char> pin_key_puzzle;  //!< Pinning key_puzzle
-    std::vector<unsigned char> pin_sig_puzzle;  //!< RIPEMD160(pin_key_nonce)
+    std::vector<unsigned char> pin_sig_puzzle;  //!< puzzle_hash(pin_key_nonce) per config hash_mode
     QSBRoundRecovery round1;
     QSBRoundRecovery round2;
 };
@@ -95,7 +97,8 @@ public:
         const QSBSpendParams& params,
         const CScript& dest_script,
         const std::vector<unsigned char>& omni_payload = {},
-        CAmount fee = 5000);
+        CAmount fee = 5000,
+        std::string* out_error = nullptr);
 
     /**
      * Build the scriptSig (witness stack) for a QSB input.
@@ -167,18 +170,22 @@ public:
         CPubKey& out_pubkey);
 
     /**
-     * QSB-specific recovery: try both recovery IDs and return the one whose
-     * Hash160(recovered_pubkey) looks like valid DER (the QSB criterion).
+     * QSB-specific recovery: try r (recid 0/1) then r+N (via the 0..3
+     * recovery-ID range) and return the candidate whose puzzle hash —
+     * computed exactly the way the LOCK computes it for `hash_mode` —
+     * looks like valid DER (the QSB criterion).
      *
      * @param[in]  sighash         The computed sighash
      * @param[in]  der_sig         The known DER signature
+     * @param[in]  hash_mode       The lock's puzzle hash mode (RIPEMD160/SHA256)
      * @param[out] out_key_nonce   The recovered compressed pubkey (key_nonce)
-     * @param[out] out_sig_puzzle  RIPEMD160(SHA256(key_nonce)) — used as sig_puzzle
+     * @param[out] out_sig_puzzle  puzzle_hash(key_nonce) per hash_mode
      * @return true if a valid recovery was found
      */
     static bool RecoverQSBPubkey(
         const uint256& sighash,
         const std::vector<unsigned char>& der_sig,
+        QSBHashMode hash_mode,
         CPubKey& out_key_nonce,
         std::vector<unsigned char>& out_sig_puzzle);
 
@@ -190,7 +197,14 @@ public:
     static bool IsValidDERSigPuzzle(const std::vector<unsigned char>& sig_puzzle);
 
     /**
-     * Recover a dummy pubkey using SIGHASH_SINGLE bug (z=1).
+     * Recover a dummy pubkey using the SIGHASH_SINGLE bug value.
+     *
+     * Bitcoin Core's SignatureHash returns uint256::ONE for SIGHASH_SINGLE
+     * with input_index >= num_outputs; secp256k1 reads those raw bytes
+     * big-endian, so the effective message scalar is 2^248 — NOT the
+     * integer 1. Dummy sigs are constructed against this z. Tries r (recid
+     * 0/1) then r+N (recid 2/3).
+     *
      * Used when QSB input index >= num_outputs.
      */
     static bool RecoverDummyPubkey(

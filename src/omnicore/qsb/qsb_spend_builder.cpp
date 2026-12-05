@@ -5,6 +5,8 @@
 #include <omnicore/qsb/qsb_spend_builder.h>
 #include <omnicore/qsb/qsb_script_assembler.h>
 
+#include <crypto/ripemd160.h>
+#include <crypto/sha256.h>
 #include <hash.h>
 #include <key.h>
 #include <pubkey.h>
@@ -20,13 +22,42 @@
 
 // Bitcoin Core's FindAndDelete and SignatureHash are declared in interpreter.h
 
-// ---------------------------------------------------------------------------
-// EC Recovery helpers
-// ---------------------------------------------------------------------------
+namespace {
 
-/**
- * Parse DER signature to extract (r, s) as 32-byte big-endian values.
- */
+//! secp256k1 group order N as a 256-bit big-endian value. Used for the
+//! r + N fallback: the v16 GPU kernels accept a puzzle sig when r OR
+//! r+N is on the curve (gpu_der_r_on_curve); for RIPEMD-160-sized r,
+//! about 34% of accepted puzzle sigs need r+N (upstream PR#6 analysis).
+//! Bitcoin Core's CPubKey::RecoverCompact only exposes recid 0..3, which
+//! covers exactly {r, r+N} x {even, odd} Y — so the r+N fallback is the
+//! recid 2/3 path.
+static const unsigned char SECP256K1_N_BE[32] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B,
+    0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41
+};
+
+//! SIGHASH_SINGLE bug value for dummy pubkey recovery.
+//!
+//! Bitcoin Core's SignatureHash returns uint256::ONE for SIGHASH_SINGLE with
+//! input_index >= num_outputs. uint256::ONE's raw little-endian bytes are
+//! (01 00 ... 00); secp256k1's recovery API reads the message as a 32-byte
+//! BIG-ENDIAN scalar, so the effective message is 2^248 — NOT the integer 1.
+//! The dummy sigs are constructed against this z, so recovery MUST use it
+//! too, or the dummies fail consensus (upstream config_a cmd_assemble note).
+void ComputeSighashSingleBugZ(uint256& out)
+{
+    // uint256::ONE in our little-endian uint256 storage = bytes 01 00 ... 00.
+    // RecoverCompact takes this uint256 directly and forwards the raw bytes
+    // to secp256k1, which interprets them big-endian — exactly the bug value.
+    out.SetHex("0000000000000000000000000000000000000000000000000000000000000001");
+    // Note: uint256 internal layout is little-endian byte order via base_blob;
+    // the uint256 with hex string "...001" has raw bytes 01 00 ... 00, which
+    // is precisely uint256::ONE and reads as 2^248 big-endian in secp256k1.
+}
+
+//! Parse DER signature to extract (r, s) as 32-byte big-endian values.
 static bool ParseDERtoRS(const std::vector<unsigned char>& der_sig,
                           unsigned char r32[32], unsigned char s32[32])
 {
@@ -73,10 +104,8 @@ static bool ParseDERtoRS(const std::vector<unsigned char>& der_sig,
     return true;
 }
 
-/**
- * Build a 65-byte compact recoverable signature for CPubKey::RecoverCompact.
- * Format: 1 byte header (27 + recid + 4 for compressed) + 32 bytes r + 32 bytes s.
- */
+//! Build a 65-byte compact recoverable signature for CPubKey::RecoverCompact.
+//! Format: 1 byte header (27 + recid [+4 compressed]) + 32 bytes r + 32 bytes s.
 static std::vector<unsigned char> BuildCompactSig(const unsigned char r32[32],
                                                    const unsigned char s32[32],
                                                    int recid, bool compressed = true)
@@ -87,6 +116,43 @@ static std::vector<unsigned char> BuildCompactSig(const unsigned char r32[32],
     memcpy(&compact[33], s32, 32);
     return compact;
 }
+
+//! Add the curve order N to a 32-byte big-endian scalar; returns false on
+//! overflow (r + N >= 2^256). The caller then skips the r+N candidate —
+//! matching upstream's `r + N < P` guard (P is a 256-bit prime larger than
+//! any valid 32-byte value except overflow; r < N always holds for parsed
+//! DER r, so r + N < P simplifies to r + N not wrapping).
+static bool AddCurveN(const unsigned char r32[32], unsigned char out32[32])
+{
+    unsigned int carry = 0;
+    for (int i = 31; i >= 0; --i) {
+        unsigned int sum = static_cast<unsigned int>(r32[i]) + SECP256K1_N_BE[i] + carry;
+        out32[i] = static_cast<unsigned char>(sum & 0xFF);
+        carry = sum >> 8;
+    }
+    return carry == 0;
+}
+
+//! Try recovery for one (r32, s32) candidate across both parity flags.
+static bool TryRecoverBothFlags(const uint256& sighash,
+                                 const unsigned char r32[32],
+                                 const unsigned char s32[32],
+                                 CPubKey& out_pubkey)
+{
+    for (int recid = 0; recid < 2; recid++) {
+        std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
+        if (out_pubkey.RecoverCompact(sighash, compact)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// EC Recovery helpers
+// ---------------------------------------------------------------------------
 
 bool QSBSpendBuilder::RecoverPubkey(
     const uint256& sighash,
@@ -99,7 +165,17 @@ bool QSBSpendBuilder::RecoverPubkey(
         return false;
     }
 
-    // Use Bitcoin Core's CPubKey::RecoverCompact which wraps secp256k1 internally
+    // recid 0..3 covers {r, r+N} x {even, odd} Y parity:
+    //   recid 0/1 = r with even/odd Y
+    //   recid 2/3 = r+N with even/odd Y
+    // Bitcoin Core's CPubKey::RecoverCompact wraps secp256k1 internally and
+    // supports the full 0..3 range. This is the r+N fallback from upstream
+    // PR#6: the v16 kernels accept a puzzle sig when r OR r+N is on the
+    // curve, so recovery must try both.
+    if (recid < 0 || recid > 3) {
+        return false;
+    }
+
     std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
     return out_pubkey.RecoverCompact(sighash, compact);
 }
@@ -107,29 +183,65 @@ bool QSBSpendBuilder::RecoverPubkey(
 bool QSBSpendBuilder::RecoverQSBPubkey(
     const uint256& sighash,
     const std::vector<unsigned char>& der_sig,
+    QSBHashMode hash_mode,
     CPubKey& out_key_nonce,
     std::vector<unsigned char>& out_sig_puzzle)
 {
-    // Try both recovery IDs (0 and 1)
-    // The correct one produces a pubkey whose Hash160 is valid DER
-    for (int recid = 0; recid < 2; recid++) {
-        CPubKey candidate;
-        if (!RecoverPubkey(sighash, der_sig, recid, candidate)) {
-            continue;
-        }
+    unsigned char r32[32], s32[32];
+    if (!ParseDERtoRS(der_sig, r32, s32)) {
+        return false;
+    }
 
-        // key_nonce = recovered compressed pubkey
-        // sig_puzzle = RIPEMD160(SHA256(key_nonce))
-        std::vector<unsigned char> pub_bytes(candidate.begin(), candidate.end());
-        uint160 h160 = Hash160(pub_bytes);
-        std::vector<unsigned char> sig_puzzle(h160.begin(), h160.end());
+    // Candidate r values: r first, then r+N when it does not wrap
+    // (upstream: r_tries = [r] + ([r + N] if r + N < P else [])).
+    unsigned char r_plus_n[32];
+    bool has_r_plus_n = AddCurveN(r32, r_plus_n);
 
-        // Check if sig_puzzle looks like valid DER (the QSB criterion)
-        // Real GPU search ensures this; for test/easy mode also accept (byte[0] >> 4) == 3
-        if (IsValidDERSigPuzzle(sig_puzzle)) {
-            out_key_nonce = candidate;
-            out_sig_puzzle = sig_puzzle;
-            return true;
+    std::vector<std::pair<const unsigned char*, const char*>> r_candidates;
+    r_candidates.emplace_back(r32, "r");
+    if (has_r_plus_n) {
+        r_candidates.emplace_back(r_plus_n, "r+N");
+    }
+
+    // For each r candidate and each parity flag, recover the pubkey and
+    // compute the puzzle hash the way the LOCK does (hash-mode aware).
+    // The script never computes the alternative hash, so an alternative-hash
+    // hit would be a fake hit — only the lock's own computation is accepted
+    // (upstream: puzzle_hash() with hash_mode).
+    for (const auto& [r_candidate, label] : r_candidates) {
+        for (int recid = 0; recid < 2; recid++) {
+            CPubKey candidate;
+            if (!TryRecoverBothFlags(sighash, r_candidate, s32, candidate)) {
+                continue;
+            }
+            if (!candidate.IsValid()) {
+                continue;
+            }
+
+            std::vector<unsigned char> pub_bytes(candidate.begin(), candidate.end());
+
+            // Puzzle hash exactly as the lock computes it for this mode.
+            std::vector<unsigned char> puzzle;
+            if (hash_mode == QSBHashMode::RIPEMD160) {
+                // OP_RIPEMD160 on the 33-byte key: plain RIPEMD160(pubkey).
+                puzzle = ComputeRIPEMD160(pub_bytes);
+            } else if (hash_mode == QSBHashMode::SHA256) {
+                // OP_SHA256 on the 33-byte key: plain SHA256(pubkey).
+                unsigned char sha_buf[CSHA256::OUTPUT_SIZE];
+                CSHA256().Write(pub_bytes.data(), pub_bytes.size()).Finalize(sha_buf);
+                puzzle.assign(sha_buf, sha_buf + sizeof(sha_buf));
+            } else {
+                // sha256_double is not supported by the model-driven emitter;
+                // recovery in that mode is undefined here.
+                return false;
+            }
+
+            if (IsValidDERSigPuzzle(puzzle)) {
+                out_key_nonce = candidate;
+                out_sig_puzzle = puzzle;
+                return true;
+            }
+            // No valid puzzle for this candidate — keep trying.
         }
     }
     return false;
@@ -151,16 +263,26 @@ bool QSBSpendBuilder::RecoverDummyPubkey(
     const std::vector<unsigned char>& der_sig,
     CPubKey& out_pubkey)
 {
-    // Dummy sigs use SIGHASH_SINGLE bug: z = 1 (when input_index >= num_outputs)
-    // So the "message hash" for recovery is simply 1 (as a uint256)
-    uint256 z_one;
-    *(z_one.begin()) = 1;  // Little-endian: 0x01 followed by 31 zeros
+    // Dummy sigs use the SIGHASH_SINGLE bug: Bitcoin Core's SignatureHash
+    // returns uint256::ONE, whose raw little-endian bytes (01 00 ... 00) are
+    // read BIG-ENDIAN by secp256k1 — the message scalar is 2^248, NOT the
+    // integer 1. Dummies are constructed against this z; recovery must match.
+    uint256 z_bug;
+    ComputeSighashSingleBugZ(z_bug);
 
-    // Try both recovery IDs
-    for (int recid = 0; recid < 2; recid++) {
-        if (RecoverPubkey(z_one, der_sig, recid, out_pubkey)) {
-            return true;
-        }
+    unsigned char r32[32], s32[32];
+    if (!ParseDERtoRS(der_sig, r32, s32)) {
+        return false;
+    }
+
+    // Try r (recid 0/1), then r+N (recid 2/3) — upstream recovers dummy
+    // pubkeys with the r+N fallback too.
+    if (TryRecoverBothFlags(z_bug, r32, s32, out_pubkey)) {
+        return true;
+    }
+    unsigned char r_plus_n[32];
+    if (AddCurveN(r32, r_plus_n)) {
+        return TryRecoverBothFlags(z_bug, r_plus_n, s32, out_pubkey);
     }
     return false;
 }
@@ -226,13 +348,12 @@ CScript QSBSpendBuilder::BuildScriptSig(
     //   Round 2: key_puzzle, key_nonce, dummy_pubs(rev), preimages(rev), indices(rev)
     //   Round 1: key_puzzle, key_nonce, dummy_pubs(rev), preimages(rev), indices(rev)
     //   Pinning: key_puzzle, key_nonce
-    //   (For P2SH: redeem script would be pushed here)
     //
-    // Reference: qsb_pipeline.py cmd_assemble() Step 4
-    //
-    // NOTE: For bare scriptPubKey (QSB), the scriptPubKey IS the QSB script.
-    // The scriptSig only contains the witness data — the redeem script push
-    // is only needed for P2SH wrapping.
+    // Reference: qsb_pipeline.py cmd_assemble() witness build (for rd in [1, 0]).
+    // The index values pushed MUST be the model-derived dummy depths from
+    // QSBScriptAssembler::ComputeWitnessIndices, NOT raw pool indices.
+    // For bare scriptPubKey (QSB), the scriptSig carries only the witness
+    // data — no redeem script push.
 
     CScript scriptSig;
 
@@ -251,8 +372,9 @@ CScript QSBSpendBuilder::BuildScriptSig(
             scriptSig << *it;
         }
 
-        // Indices in reverse order
-        for (auto it = rr.subset.rbegin(); it != rr.subset.rend(); ++it) {
+        // Model-derived witness index numbers in reverse order (selection 0
+        // ends on top, matching the model's _seed_witness order).
+        for (auto it = rr.witness_indices.rbegin(); it != rr.witness_indices.rend(); ++it) {
             QSBScriptAssembler::PushNumber(scriptSig, *it);
         }
     };
@@ -264,8 +386,6 @@ CScript QSBSpendBuilder::BuildScriptSig(
     pushRound(solution.round1);
 
     // Pinning data (top of stack)
-    // Stack order after scriptSig execution: R2_data ← R1_data ← pin_data
-    // QSB script expects: pin_key_nonce pin_key_puzzle on stack (key_nonce on top)
     scriptSig << solution.pin_key_puzzle;
     scriptSig << solution.pin_key_nonce;
 
@@ -282,18 +402,27 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     const QSBSpendParams& params,
     const CScript& dest_script,
     const std::vector<unsigned char>& omni_payload,
-    CAmount fee)
+    CAmount fee,
+    std::string* out_error)
 {
     assert(material.IsValid());
     assert((int)params.round1_indices.size() == config.T1Total());
     assert((int)params.round2_indices.size() == config.T2Total());
+
+    // Model-derived witness index numbers for the chosen subsets. The
+    // selection loop reads these, not the raw pool indices.
+    std::map<int, std::vector<int>> subsets;
+    subsets[0] = params.round1_indices;
+    subsets[1] = params.round2_indices;
+    std::map<int, std::vector<int>> witness_indices =
+        QSBScriptAssembler::ComputeWitnessIndices(config, subsets);
 
     CMutableTransaction tx;
     tx.nVersion = 1;
     tx.nLockTime = params.locktime;
 
     // ========================================================================
-    // Inputs
+    // Inputs — Config A shape: helper input at index 0, QSB at index 1
     // ========================================================================
     CTxIn helper_in;
     helper_in.prevout = COutPoint(uint256(), 0);
@@ -325,7 +454,7 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     tx.vout.push_back(dest_out);
 
     // ========================================================================
-    // Assemble the QSB script (redeem script)
+    // Assemble the QSB script (bare scriptPubKey)
     // ========================================================================
     CScript full_script = QSBScriptAssembler::Assemble(material, config);
 
@@ -340,9 +469,10 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     QSBSpendSolution solution;
     solution.locktime = params.locktime;
 
-    // Recover pin key_nonce and sig_puzzle
+    // Recover pin key_nonce and sig_puzzle (hash-mode aware, r/r+N)
     CPubKey pin_key_nonce;
-    if (RecoverQSBPubkey(pin_hash, material.pin_sig, pin_key_nonce, solution.pin_sig_puzzle)) {
+    if (RecoverQSBPubkey(pin_hash, material.pin_sig, config.hash_mode,
+                         pin_key_nonce, solution.pin_sig_puzzle)) {
         solution.pin_key_nonce.assign(pin_key_nonce.begin(), pin_key_nonce.end());
 
         // Recover pin key_puzzle from sig_puzzle (which is itself a signature)
@@ -358,7 +488,7 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
                                             sp_hashtype, 0, SigVersion::BASE, nullptr);
 
         CPubKey pin_key_puzzle;
-        for (int recid = 0; recid < 2; recid++) {
+        for (int recid = 0; recid < 4; recid++) {
             if (RecoverPubkey(puzzle_hash, solution.pin_sig_puzzle, recid, pin_key_puzzle)) {
                 solution.pin_key_puzzle.assign(pin_key_puzzle.begin(), pin_key_puzzle.end());
                 break;
@@ -384,14 +514,18 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
         rr.signed_indices.assign(indices.begin(), indices.begin() + t_signed);
         rr.bonus_indices.assign(indices.begin() + t_signed, indices.end());
 
+        // Model-derived witness index numbers for this round's selections
+        rr.witness_indices = witness_indices[ri];
+
         // Compute round sighash
         uint256 round_hash = ComputeRoundSighash(
             ctx_tx, full_script, sig_nonce,
             round_material.dummy_sigs, indices, QSB_INPUT_INDEX);
 
-        // Recover round key_nonce
+        // Recover round key_nonce (hash-mode aware, r/r+N)
         CPubKey round_key_nonce;
-        if (RecoverQSBPubkey(round_hash, sig_nonce, round_key_nonce, rr.sig_puzzle)) {
+        if (RecoverQSBPubkey(round_hash, sig_nonce, config.hash_mode,
+                             round_key_nonce, rr.sig_puzzle)) {
             rr.key_nonce.assign(round_key_nonce.begin(), round_key_nonce.end());
 
             // Recover round key_puzzle from sig_puzzle
@@ -405,7 +539,7 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
                                                      rnd_sp_hashtype, 0, SigVersion::BASE, nullptr);
 
             CPubKey round_key_puzzle;
-            for (int recid = 0; recid < 2; recid++) {
+            for (int recid = 0; recid < 4; recid++) {
                 if (RecoverPubkey(rnd_puzzle_hash, rr.sig_puzzle, recid, round_key_puzzle)) {
                     rr.key_puzzle.assign(round_key_puzzle.begin(), round_key_puzzle.end());
                     break;
@@ -413,12 +547,38 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
             }
         }
 
-        // Recover dummy pubkeys (z=1 via SIGHASH_SINGLE bug)
+        // Recover dummy pubkeys (z = 2^248 SIGHASH_SINGLE bug, r/r+N fallback).
+        //
+        // PRECONDITION: the SIGHASH_SINGLE bug only applies when the QSB
+        // input index >= number of outputs (the bug returns uint256::ONE).
+        // With an Omni OP_RETURN payload the tx has 2 outputs, so input 1 < 2
+        // and the bug does NOT fire — dummy recovery is then impossible with
+        // the bug z and the spend cannot be assembled from synthetic dummies.
+        // Guard the invariant instead of crashing (upstream cmd_assemble
+        // "assembly now stops" — but as a returned error, not an abort).
+        {
+            if (!(QSB_INPUT_INDEX >= tx.vout.size())) {
+                if (out_error) {
+                    *out_error = "QSB: SIGHASH_SINGLE bug precondition failed "
+                                "(QSB input index < output count). "
+                                "Dummy pubkey recovery requires input_index >= num_outputs.";
+                }
+                return tx;
+            }
+        }
         for (int idx : indices) {
             CPubKey dummy_pub;
             if (RecoverDummyPubkey(round_material.dummy_sigs[idx], dummy_pub)) {
                 rr.dummy_pubkeys.push_back(
                     std::vector<unsigned char>(dummy_pub.begin(), dummy_pub.end()));
+            } else {
+                // A dummy that fails recovery would shift every later witness
+                // push (upstream cmd_assemble: "assembly now stops" instead of
+                // silently dropping the key).
+                if (out_error) {
+                    *out_error = "QSB: dummy pubkey recovery failed; refusing to assemble";
+                }
+                return tx;
             }
         }
 

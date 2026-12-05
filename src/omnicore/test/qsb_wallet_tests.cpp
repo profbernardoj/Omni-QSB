@@ -423,13 +423,17 @@ BOOST_AUTO_TEST_CASE(assembler_pinning_section_structure)
     CScript script = QSBScriptAssembler::Assemble(material, config);
     
     // Pinning section starts with push of 9-byte pin_sig
-    // Format: 09 <9 bytes> OP_OVER(0x78) OP_CHECKSIGVERIFY(0xad) OP_RIPEMD160(0xa6) OP_SWAP(0x7c) OP_CHECKSIGVERIFY(0xad)
+    // Format: 09 <9 bytes> OP_OVER(0x78) OP_CHECKSIGVERIFY(0xad) <hashop> OP_SWAP(0x7c) OP_CHECKSIGVERIFY(0xad)
+    // <hashop> follows the config's hash mode: OP_SHA256(0xa8) for SHA256
+    // (test config default), OP_RIPEMD160(0xa6) for RIPEMD160 mode.
     const unsigned char* data = script.data();
+    const unsigned char expected_hashop =
+        (config.hash_mode == QSBHashMode::RIPEMD160) ? 0xa6 : 0xa8;
     BOOST_CHECK_EQUAL(data[0], 0x09);  // push 9 bytes
     // Bytes 1-9: pin_sig
     BOOST_CHECK_EQUAL(data[10], 0x78);  // OP_OVER
     BOOST_CHECK_EQUAL(data[11], 0xad);  // OP_CHECKSIGVERIFY
-    BOOST_CHECK_EQUAL(data[12], 0xa6);  // OP_RIPEMD160
+    BOOST_CHECK_EQUAL(data[12], expected_hashop);  // mode-correct puzzle hash op
     BOOST_CHECK_EQUAL(data[13], 0x7c);  // OP_SWAP
     BOOST_CHECK_EQUAL(data[14], 0xad);  // OP_CHECKSIGVERIFY
 }
@@ -1122,9 +1126,11 @@ BOOST_AUTO_TEST_CASE(ec_recovery_different_recids_give_different_pubkeys)
     }
 }
 
-BOOST_AUTO_TEST_CASE(ec_recovery_dummy_pubkey_z_equals_1)
+// Dummy sigs should recover using the SIGHASH_SINGLE bug value.
+// Bitcoin Core's SignatureHash returns uint256::ONE whose raw bytes are
+// read big-endian by secp256k1 — the effective message scalar is 2^248.
+BOOST_AUTO_TEST_CASE(ec_recovery_dummy_pubkey_z_is_sighash_single_bug)
 {
-    // Dummy sigs should recover using z=1 (SIGHASH_SINGLE bug)
     QSBConfig config = QSBConfig::Test();
     QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
     
@@ -1364,8 +1370,12 @@ BOOST_AUTO_TEST_CASE(wallet_store_and_spend_material)
     qsb.Shutdown();
 }
 
-BOOST_AUTO_TEST_CASE(wallet_spend_with_omni_payload)
+BOOST_AUTO_TEST_CASE(wallet_spend_with_omni_payload_rejected_by_precondition)
 {
+    // The SIGHASH_SINGLE bug requires QSB input index >= num_outputs.
+    // With an Omni OP_RETURN payload the tx has 2 outputs, input 1 < 2,
+    // so the bug does not fire and dummy recovery cannot work. The spend
+    // must be REJECTED with a clear error (not crash, not mis-assemble).
     QSBWallet qsb;
     qsb.Initialize();
 
@@ -1384,13 +1394,11 @@ BOOST_AUTO_TEST_CASE(wallet_spend_with_omni_payload)
 
     bool ok = qsb.CreateQSBSpendTx(
         outpoint, dest, payload, 100, {0, 1}, {0, 1}, tx, error);
-    BOOST_CHECK_MESSAGE(ok, "CreateQSBSpendTx failed: " + error);
-
-    // Output 0 should be OP_RETURN with Omni payload
-    BOOST_CHECK_GE(tx.vout.size(), 2u);
-    BOOST_CHECK_EQUAL(tx.vout[0].nValue, 0);
-    CScript expected_opreturn = CScript() << OP_RETURN << payload;
-    BOOST_CHECK(tx.vout[0].scriptPubKey == expected_opreturn);
+    BOOST_CHECK_MESSAGE(!ok, "Omni-payload spend must be rejected (precondition)");
+    BOOST_CHECK_MESSAGE(
+        error.find("SIGHASH_SINGLE bug precondition") != std::string::npos,
+        "Error should name the SIGHASH_SINGLE precondition, got: " + error);
+    BOOST_CHECK_EQUAL(tx.vout.size(), 0u);  // nothing partially built
 
     qsb.Shutdown();
 }

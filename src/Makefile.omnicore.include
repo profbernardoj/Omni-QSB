@@ -50,6 +50,7 @@ OMNICORE_H = \
   omnicore/qsb/qsb_lumerin_transport.h \
   omnicore/qsb/qsb_wallet.h \
   omnicore/qsb/qsb_script_assembler.h \
+  omnicore/qsb/qsb_stack_model.h \
   omnicore/qsb/qsb_spend_builder.h
 
 OMNICORE_CPP = \
@@ -104,6 +105,7 @@ OMNICORE_CPP = \
   omnicore/qsb/qsb_lumerin_transport.cpp \
   omnicore/qsb/qsb_wallet.cpp \
   omnicore/qsb/qsb_script_assembler.cpp \
+  omnicore/qsb/qsb_stack_model.cpp \
   omnicore/qsb/qsb_spend_builder.cpp
 
 if ENABLE_WALLET

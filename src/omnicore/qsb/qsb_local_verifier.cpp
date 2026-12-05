@@ -34,6 +34,13 @@ std::vector<unsigned char> ComputeHash160(const std::vector<unsigned char>& data
     return result;
 }
 
+std::vector<unsigned char> ComputeSHA256(const std::vector<unsigned char>& data)
+{
+    unsigned char sha_buf[CSHA256::OUTPUT_SIZE];
+    CSHA256().Write(data.data(), data.size()).Finalize(sha_buf);
+    return std::vector<unsigned char>(sha_buf, sha_buf + sizeof(sha_buf));
+}
+
 // ---------------------------------------------------------------------------
 // DER signature validation (mirrors Bitcoin Core interpreter logic)
 // ---------------------------------------------------------------------------
@@ -153,7 +160,8 @@ bool IsValidCompressedPubKey(const std::vector<unsigned char>& pubkey)
 bool VerifyPinningResult(
     const QSBPinningResult& result,
     const std::vector<unsigned char>& scriptcode_midstate,
-    QSBVerifyError& error)
+    QSBVerifyError& error,
+    QSBHashMode hash_mode)
 {
     // 1. Validate recovered pubkey is a valid compressed public key
     if (!IsValidCompressedPubKey(result.recovered_pubkey)) {
@@ -162,25 +170,36 @@ bool VerifyPinningResult(
         return false;
     }
 
-    // 2. Verify RIPEMD160(recovered_pubkey) matches the claimed hash
+    // 2. Verify HASH(recovered_pubkey) matches the claimed hash, where HASH
+    //    is the lock's own puzzle hash op for the configured mode
+    //    (RIPEMD160 or SHA256 — PR#6 hash-mode fix). SHA256_DOUBLE is not
+    //    supported by the model-driven emitter.
     //
     //    The pinning puzzle requires finding a (sequence, locktime) pair such that
     //    the implicit ECDSA pubkey recovery from the sighash produces a pubkey
-    //    whose RIPEMD160 hash satisfies the DER-valid constraint.
+    //    whose puzzle hash satisfies the DER-valid constraint.
+    if (hash_mode == QSBHashMode::SHA256_DOUBLE) {
+        error.code = "UNSUPPORTED_HASH_MODE";
+        error.message = "sha256_double pinning is not supported";
+        return false;
+    }
+    std::vector<unsigned char> computed_hash =
+        (hash_mode == QSBHashMode::SHA256)
+            ? ComputeSHA256(result.recovered_pubkey)
+            : ComputeRIPEMD160(result.recovered_pubkey);
     //
     //    The provider returns the recovered pubkey and its RIPEMD160. We verify
     //    the hash is correctly computed.
-    std::vector<unsigned char> computed_hash = ComputeRIPEMD160(result.recovered_pubkey);
 
     if (result.ripemd160_hash.size() != 20) {
         error.code = "INVALID_HASH_SIZE";
-        error.message = "RIPEMD160 hash must be exactly 20 bytes";
+        error.message = "Puzzle hash must be exactly 20 bytes";
         return false;
     }
 
     if (computed_hash != result.ripemd160_hash) {
         error.code = "HASH_MISMATCH";
-        error.message = "RIPEMD160(recovered_pubkey) does not match claimed hash";
+        error.message = "Puzzle hash of recovered_pubkey does not match claimed hash";
         return false;
     }
 

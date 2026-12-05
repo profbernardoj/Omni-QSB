@@ -176,7 +176,7 @@ public:
      * @param[out] script  The assembled output script
      * @return true on success
      */
-    bool AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script);
+    bool AssembleQSBOutput(const QSBPoolEntry& entry, CScript& script, QSBScriptMaterial* out_material = nullptr);
 
     /**
      * Create a ready-to-use QSB address.
@@ -189,6 +189,32 @@ public:
      * @return true if address created, false if pool empty or QSB not initialized
      */
     bool CreateQSBAddress(uint160& qsbId, CScript& script, int timeout_ms = 0);
+
+    /**
+     * Take the pending material for a QSB address created via
+     * CreateQSBAddress. Pending material is keyed by QSB ID and consumed
+     * (removed) on take — one funding per address.
+     *
+     * @param[in]  qsbId    The QSB identifier returned by CreateQSBAddress
+     * @param[out] material The full script material for that address
+     * @param[out] script   The assembled bare scriptPubKey
+     * @return true if pending material exists for this QSB ID
+     */
+    bool TakePendingMaterial(const uint160& qsbId,
+                             QSBScriptMaterial& material,
+                             CScript& script);
+
+    /**
+     * Register the funding outpoint for a QSB address: move pending material
+     * into the spend-side material store keyed by the ACTUAL funding outpoint
+     * (bridging estimate→broadcast drift per SOP-041 §6 gotcha 5).
+     *
+     * @param[in] qsbId     The QSB identifier
+     * @param[in] outpoint  The actual funding outpoint (post-broadcast)
+     * @param[in] amount    Funded amount (satoshis)
+     * @return true if pending material existed and was registered
+     */
+    bool RegisterFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount);
 
     // =================================================================
     // Spend Side (Segment 7)
@@ -250,6 +276,14 @@ private:
     //! Material store: outpoint → stored material for spending
     //! Key: txid:vout as string for simplicity
     std::map<std::string, StoredMaterial> m_material_store;
+
+    //! Pending material: QSB ID → material created but not yet funded.
+    //! Consumed by TakePendingMaterial / RegisterFunding.
+    struct PendingMaterial {
+        QSBScriptMaterial material;
+        CScript script;
+    };
+    std::map<uint160, PendingMaterial> m_pending_material;
 
     bool m_initialized = false;
 };
