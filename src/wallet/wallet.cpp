@@ -4532,6 +4532,14 @@ bool CWallet::TakeQSBPendingMaterial(const uint160& qsbId,
     return static_cast<QSBWallet*>(m_qsbWallet)->TakePendingMaterial(qsbId, material, script);
 }
 
+bool CWallet::PeekQSBPendingMaterial(const uint160& qsbId,
+                                      QSBScriptMaterial& material,
+                                      CScript& script) const
+{
+    if (!m_qsbWallet) return false;
+    return static_cast<const QSBWallet*>(m_qsbWallet)->PeekPendingMaterial(qsbId, material, script);
+}
+
 bool CWallet::RegisterQSBFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount)
 {
     if (!m_qsbWallet) return false;

@@ -118,10 +118,10 @@ static std::vector<unsigned char> BuildCompactSig(const unsigned char r32[32],
 }
 
 //! Add the curve order N to a 32-byte big-endian scalar; returns false on
-//! overflow (r + N >= 2^256). The caller then skips the r+N candidate —
-//! matching upstream's `r + N < P` guard (P is a 256-bit prime larger than
-//! any valid 32-byte value except overflow; r < N always holds for parsed
-//! DER r, so r + N < P simplifies to r + N not wrapping).
+//! 256-bit overflow. NOTE: this is only a representability check — the real
+//! recid-2/3 constraint secp256k1 enforces is r < P−N, checked inside
+//! RecoverCompact itself. Recovery must pass the ORIGINAL r with recid 2/3
+//! (secp256k1 adds N internally); never pass r+N as the scalar.
 static bool AddCurveN(const unsigned char r32[32], unsigned char out32[32])
 {
     unsigned int carry = 0;
@@ -134,12 +134,17 @@ static bool AddCurveN(const unsigned char r32[32], unsigned char out32[32])
 }
 
 //! Try recovery for one (r32, s32) candidate across both parity flags.
+//! `is_plus_n` selects the recid base: recid 0/1 encodes r, recid 2/3
+//! encodes r+N (secp256k1 recovery math: recid bit 1 selects x+N).
 static bool TryRecoverBothFlags(const uint256& sighash,
                                  const unsigned char r32[32],
                                  const unsigned char s32[32],
-                                 CPubKey& out_pubkey)
+                                 CPubKey& out_pubkey,
+                                 bool is_plus_n = false)
 {
-    for (int recid = 0; recid < 2; recid++) {
+    const int base = is_plus_n ? 2 : 0;
+    for (int p = 0; p < 2; ++p) {
+        const int recid = base + p;
         std::vector<unsigned char> compact = BuildCompactSig(r32, s32, recid, true);
         if (out_pubkey.RecoverCompact(sighash, compact)) {
             return true;
@@ -192,15 +197,20 @@ bool QSBSpendBuilder::RecoverQSBPubkey(
         return false;
     }
 
-    // Candidate r values: r first, then r+N when it does not wrap
-    // (upstream: r_tries = [r] + ([r + N] if r + N < P else [])).
+    // Candidate r values: r (recid 0/1), then the r+N recovery (recid 2/3)
+    // when representable. has_r_plus_n doubles as the representability check;
+    // secp256k1 itself enforces the real constraint (r < P-N) at recover time.
     unsigned char r_plus_n[32];
     bool has_r_plus_n = AddCurveN(r32, r_plus_n);
 
-    std::vector<std::pair<const unsigned char*, const char*>> r_candidates;
-    r_candidates.emplace_back(r32, "r");
+    std::vector<std::pair<const unsigned char*, bool>> r_candidates;
+    r_candidates.emplace_back(r32, false);
     if (has_r_plus_n) {
-        r_candidates.emplace_back(r_plus_n, "r+N");
+        // CRITICAL: pass the ORIGINAL r32, not r_plus_n. secp256k1's recid
+        // bit 1 adds N internally (secp256k1_scalar_set_b32 on r+N would
+        // overflow — r+N ∈ [N,2N) is never a valid scalar). recid 2/3 with
+        // plain r is the correct r+N recovery construction.
+        r_candidates.emplace_back(r32, true);
     }
 
     // For each r candidate and each parity flag, recover the pubkey and
@@ -208,15 +218,14 @@ bool QSBSpendBuilder::RecoverQSBPubkey(
     // The script never computes the alternative hash, so an alternative-hash
     // hit would be a fake hit — only the lock's own computation is accepted
     // (upstream: puzzle_hash() with hash_mode).
-    for (const auto& [r_candidate, label] : r_candidates) {
-        for (int recid = 0; recid < 2; recid++) {
-            CPubKey candidate;
-            if (!TryRecoverBothFlags(sighash, r_candidate, s32, candidate)) {
-                continue;
-            }
-            if (!candidate.IsValid()) {
-                continue;
-            }
+    for (const auto& [r_candidate, is_plus_n] : r_candidates) {
+        CPubKey candidate;
+        if (!TryRecoverBothFlags(sighash, r_candidate, s32, candidate, is_plus_n)) {
+            continue;
+        }
+        if (!candidate.IsValid()) {
+            continue;
+        }
 
             std::vector<unsigned char> pub_bytes(candidate.begin(), candidate.end());
 
@@ -242,7 +251,6 @@ bool QSBSpendBuilder::RecoverQSBPubkey(
                 return true;
             }
             // No valid puzzle for this candidate — keep trying.
-        }
     }
     return false;
 }
@@ -275,14 +283,15 @@ bool QSBSpendBuilder::RecoverDummyPubkey(
         return false;
     }
 
-    // Try r (recid 0/1), then r+N (recid 2/3) — upstream recovers dummy
-    // pubkeys with the r+N fallback too.
-    if (TryRecoverBothFlags(z_bug, r32, s32, out_pubkey)) {
+    // Try r (recid 0/1), then r+N (recid 2/3 with the ORIGINAL r bytes —
+    // secp256k1 adds N internally for recid bit 1; passing r+N directly
+    // would overflow the scalar parse and always fail).
+    unsigned char r_plus_n[32];
+    if (TryRecoverBothFlags(z_bug, r32, s32, out_pubkey, /*is_plus_n=*/false)) {
         return true;
     }
-    unsigned char r_plus_n[32];
     if (AddCurveN(r32, r_plus_n)) {
-        return TryRecoverBothFlags(z_bug, r_plus_n, s32, out_pubkey);
+        return TryRecoverBothFlags(z_bug, r32, s32, out_pubkey, /*is_plus_n=*/true);
     }
     return false;
 }

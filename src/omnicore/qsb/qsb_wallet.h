@@ -205,6 +205,15 @@ public:
                              CScript& script);
 
     /**
+     * Non-destructive read of pending material for a QSB address. Does not
+     * consume the entry — used by fundqsbaddress to probe before building
+     * the funding transaction so failed attempts never lose the material.
+     */
+    bool PeekPendingMaterial(const uint160& qsbId,
+                             QSBScriptMaterial& material,
+                             CScript& script) const;
+
+    /**
      * Register the funding outpoint for a QSB address: move pending material
      * into the spend-side material store keyed by the ACTUAL funding outpoint
      * (bridging estimate→broadcast drift per SOP-041 §6 gotcha 5).

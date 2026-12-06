@@ -188,12 +188,15 @@ bool VerifyPinningResult(
             ? ComputeSHA256(result.recovered_pubkey)
             : ComputeRIPEMD160(result.recovered_pubkey);
     //
-    //    The provider returns the recovered pubkey and its RIPEMD160. We verify
-    //    the hash is correctly computed.
-
-    if (result.ripemd160_hash.size() != 20) {
+    //    The provider returns the recovered pubkey and its puzzle hash. We
+    //    verify the hash is correctly computed.
+    const size_t expected_size =
+        (hash_mode == QSBHashMode::SHA256) ? 32 : 20;
+    if (result.ripemd160_hash.size() != expected_size) {
         error.code = "INVALID_HASH_SIZE";
-        error.message = "Puzzle hash must be exactly 20 bytes";
+        error.message = std::string("Puzzle hash must be exactly ") +
+                        ((hash_mode == QSBHashMode::SHA256) ? "32" : "20") +
+                        " bytes";
         return false;
     }
 
@@ -209,43 +212,44 @@ bool VerifyPinningResult(
     //    a valid DER-encoded signature (or prefix thereof). This is the core
     //    proof-of-work: finding a pubkey whose hash looks like a DER signature.
     //
-    //    The 20-byte RIPEMD160 output must parse as a valid DER structure.
-    //    Since 20 bytes is shorter than a full ECDSA signature (typically 70-72
-    //    bytes), we check that the first bytes form a valid DER prefix:
+    //    The puzzle hash must parse as a valid DER structure.
+    //    Since the hash is shorter than a full ECDSA signature (typically
+    //    70-72 bytes), we check that the first bytes form a valid DER prefix:
     //      0x30 [len] 0x02 [R-len] [R bytes...]
     //
     //    NOTE: This is a PREFIX CHECK ONLY — we validate the DER structure fits
-    //    within 20 bytes, not that it's a complete signature. Full signature
-    //    validation happens during transaction assembly (sighash verification).
-    //
-    //    This is the "DER-valid RIPEMD160" target from the spec.
-    if (result.ripemd160_hash.size() < 4) {
+    //    within the hash length, not that it's a complete signature. Full
+    //    signature validation happens during transaction assembly (sighash
+    //    verification). This is the "DER-valid puzzle hash" target from the
+    //    spec, applied to both hash modes.
+    const size_t hash_len = result.ripemd160_hash.size();
+    if (hash_len < 4) {
         error.code = "DER_TOO_SHORT";
-        error.message = "RIPEMD160 hash too short for DER prefix check";
+        error.message = "Puzzle hash too short for DER prefix check";
         return false;
     }
 
-    // Check DER prefix structure in the 20-byte hash:
+    // Check DER prefix structure in the hash:
     //   Byte 0: 0x30 (SEQUENCE tag)
-    //   Byte 1: length byte (must be <= 18 for remaining 18 bytes)
+    //   Byte 1: length byte (must fit within hash_len - 2 bytes)
     //   Byte 2: 0x02 (INTEGER tag for R)
     //   Byte 3: R length (must be > 0 and fit within remaining bytes)
     if (result.ripemd160_hash[0] != 0x30) {
         error.code = "DER_BAD_TAG";
-        error.message = "RIPEMD160 hash byte 0 is not 0x30 (SEQUENCE)";
+        error.message = "Puzzle hash byte 0 is not 0x30 (SEQUENCE)";
         return false;
     }
 
     unsigned char total_len = result.ripemd160_hash[1];
-    if (total_len > 18) { // 20 - 2 (tag + length byte) = 18 max
+    if (total_len > hash_len - 2) { // tag + length byte consumed
         error.code = "DER_BAD_LENGTH";
-        error.message = "DER total length exceeds available bytes in 20-byte hash";
+        error.message = "DER total length exceeds available bytes in puzzle hash";
         return false;
     }
 
     if (result.ripemd160_hash[2] != 0x02) {
         error.code = "DER_BAD_R_TAG";
-        error.message = "RIPEMD160 hash byte 2 is not 0x02 (INTEGER for R)";
+        error.message = "Puzzle hash byte 2 is not 0x02 (INTEGER for R)";
         return false;
     }
 

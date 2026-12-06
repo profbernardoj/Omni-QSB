@@ -334,6 +334,19 @@ bool QSBWallet::TakePendingMaterial(const uint160& qsbId,
     return true;
 }
 
+bool QSBWallet::PeekPendingMaterial(const uint160& qsbId,
+                                     QSBScriptMaterial& material,
+                                     CScript& script) const
+{
+    auto it = m_pending_material.find(qsbId);
+    if (it == m_pending_material.end()) {
+        return false;
+    }
+    material = it->second.material;
+    script = it->second.script;
+    return true;
+}
+
 bool QSBWallet::RegisterFunding(const uint160& qsbId, const COutPoint& outpoint, CAmount amount)
 {
     PendingMaterial pm;
@@ -427,8 +440,9 @@ bool QSBWallet::CreateQSBSpendTx(const COutPoint& qsbOutpoint,
     std::string buildError;
     outTx = QSBSpendBuilder::BuildSpendTx(
         sm.material, sm.config, params, destScript, omniPayload, 5000, &buildError);
-    if (!outTx.vin.empty() && !buildError.empty()) {
-        // BuildSpendTx hit a precondition failure and returned early (vin empty).
+    if (!buildError.empty()) {
+        // BuildSpendTx hit a precondition/recovery failure; leave nothing
+        // partially constructed for the caller.
         outError = buildError;
         outTx = CMutableTransaction();
         return false;

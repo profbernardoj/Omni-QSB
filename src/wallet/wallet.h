@@ -1262,6 +1262,13 @@ public:
                                 CScript& script);
 
     /**
+     * Non-destructive probe of pending material (does not consume it).
+     */
+    bool PeekQSBPendingMaterial(const uint160& qsbId,
+                                QSBScriptMaterial& material,
+                                CScript& script) const;
+
+    /**
      * Register a funding outpoint for a QSB address: moves pending material
      * into the spend-side store keyed by the actual funding outpoint.
      */

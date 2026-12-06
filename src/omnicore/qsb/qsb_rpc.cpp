@@ -201,7 +201,7 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
         },
         RPCExamples{
             HelpExampleCli("createqsbspend",
-                "\"abc123...\" 0 \"1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa\" 700000 "
+                "\"abc123...\" 0 \"" + EXAMPLE_ADDRESS[0] + "\" 700000 "
                 "\"[0,1,2,3,4,5,6,7,8]\" \"[0,1,2,3,4,5,6,7]\"")
         }
     }.Check(request);
@@ -305,7 +305,6 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
         {
             {"qsb_id", RPCArg::Type::STR, RPCArg::Optional::NO, "The QSB address (qs1/qst1/qsrt1...) to fund"},
             {"amount", RPCArg::Type::AMOUNT, RPCArg::Optional::NO, "Amount to spend in " + CURRENCY_UNIT},
-            {"fromaddress", RPCArg::Type::STR, RPCArg::Optional::OMITTED_NAMED_ARG, "Unused (coin selection picks from the wallet)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -339,13 +338,22 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
         throw JSONRPCError(RPC_TYPE_ERROR, "Invalid amount for fund");
     }
 
-    // Take the pending material for this address (consumed on take).
+    // Peek at the pending material WITHOUT consuming it yet — the take is
+    // destructive, so any failure between take and successful broadcast
+    // would permanently lose the material (address un-fundable).
     QSBScriptMaterial material;
     CScript qsbScript;
-    if (!pwallet->TakeQSBPendingMaterial(qsbId, material, qsbScript)) {
-        throw JSONRPCError(RPC_MISC_ERROR,
-            "No pending QSB material for this address. Call createqsbaddress first "
-            "(pending material exists only between createqsbaddress and a successful fund). ");
+    {
+        // Non-destructive existence probe via the wallet wrapper.
+        QSBScriptMaterial probe_material;
+        CScript probe_script;
+        if (!pwallet->PeekQSBPendingMaterial(qsbId, probe_material, probe_script)) {
+            throw JSONRPCError(RPC_MISC_ERROR,
+                "No pending QSB material for this address. Call createqsbaddress first "
+                "(pending material exists only between createqsbaddress and a successful fund). ");
+        }
+        material = probe_material;
+        qsbScript = probe_script;
     }
 
     // Build and broadcast the funding transaction with the FULL script output.
@@ -385,10 +393,13 @@ static UniValue fundqsbaddress(const JSONRPCRequest& request)
 
     pwallet->CommitTransaction(txRef, {} /* mapValue */, {} /* orderForm */);
 
-    // Store the taken material directly against the ACTUAL funding outpoint.
-    // (Do NOT call RegisterQSBFunding here — TakeQSBPendingMaterial already
-    // consumed the pending entry, so Register would find nothing and the
-    // material would be lost. Take → Store is the correct pairing.)
+    // NOW consume the pending entry (destructive) and store it against the
+    // ACTUAL funding outpoint. Every failure path above leaves the pending
+    // material intact — the address stays fundable after a failed attempt.
+    if (!pwallet->TakeQSBPendingMaterial(qsbId, material, qsbScript)) {
+        throw JSONRPCError(RPC_MISC_ERROR,
+            "Pending QSB material vanished during funding (concurrent fund attempt?)");
+    }
     const uint256 fundingTxid = txRef->GetHash();
     pwallet->StoreQSBMaterial(COutPoint(fundingTxid, (uint32_t)qsb_vout),
                               material, QSBConfig::ConfigA(), qsbScript,
@@ -453,13 +464,31 @@ static UniValue registerqsbfunding(const JSONRPCRequest& request)
     }
 
     // Look up the funded amount from chain state for material store metadata.
-    CAmount amount = 0;
+    // GetTransaction requires the tx in the mempool/chain (or -txindex); a
+    // miss must fail LOUDLY — storing amount=0 would corrupt the spend's
+    // fee logic later.
     CTransactionRef txRef;
     const Consensus::Params& consensusParams = Params().GetConsensus();
     uint256 hashBlock;
-    if (GetTransaction(txid, txRef, consensusParams, hashBlock)
-        && vout < (int)txRef->vout.size()) {
-        amount = txRef->vout[vout].nValue;
+    if (!GetTransaction(txid, txRef, consensusParams, hashBlock)
+        || vout >= (int)txRef->vout.size()) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+            "Funding txid not found in mempool/chain (enable -txindex for non-mempool lookups), "
+            "or vout out of range for this transaction");
+    }
+    CAmount amount = txRef->vout[vout].nValue;
+
+    // Security hardening: the registered outpoint must actually carry the
+    // pending material's QSB script — otherwise a caller could register an
+    // unrelated outpoint and create an unspendable "spend" later.
+    {
+        QSBScriptMaterial probe_material;
+        CScript probe_script;
+        if (pwallet->PeekQSBPendingMaterial(qsbId, probe_material, probe_script)
+            && txRef->vout[vout].scriptPubKey != probe_script) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+                "Funding outpoint scriptPubKey does not match the pending QSB material");
+        }
     }
 
     if (!pwallet->RegisterQSBFunding(qsbId, COutPoint(txid, (uint32_t)vout), amount)) {
@@ -480,7 +509,7 @@ static const CRPCCommand commands[] =
   //  -------------------  ------------------  ------------------  ----------
     { "qsb",               "qsbpoolstatus",    &qsbpoolstatus,     {} },
     { "qsb",               "createqsbaddress", &createqsbaddress,  {"config"} },
-    { "qsb",               "fundqsbaddress",   &fundqsbaddress,    {"qsb_id", "amount", "fromaddress"} },
+    { "qsb",               "fundqsbaddress",   &fundqsbaddress,    {"qsb_id", "amount"} },
     { "qsb",               "registerqsbfunding", &registerqsbfunding, {"qsb_id", "txid", "vout"} },
     { "qsb",               "createqsbspend",   &createqsbspend,    {"txid", "vout", "destination", "locktime", "round1_indices", "round2_indices", "omni_payload"} },
 };
