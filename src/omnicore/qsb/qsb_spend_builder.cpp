@@ -433,8 +433,21 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     // ========================================================================
     // Inputs — Config A shape: helper input at index 0, QSB at index 1
     // ========================================================================
+    // The helper input MUST be a real, unspent UTXO: it carries the
+    // OP_CHECKSIG whose recovered pubkey is the pinning key_nonce. A null
+    // outpoint produces a template that fails relay with
+    // "bad-txns-inputs-missingorspent". Reject a null helper outpoint up
+    // front so callers cannot build an unrelayable spend.
+    if (params.helper_outpoint.IsNull()) {
+        if (out_error) {
+            *out_error = "helper_outpoint is null: the Config A layout requires a real "
+                         "helper UTXO at input index 0 (use helper_txid/helper_vout "
+                         "from a wallet UTXO, or provide one via fundqsbaddress change)";
+        }
+        return CMutableTransaction();
+    }
     CTxIn helper_in;
-    helper_in.prevout = COutPoint(uint256(), 0);
+    helper_in.prevout = params.helper_outpoint;
     helper_in.nSequence = 0xfffffffe;
     tx.vin.push_back(helper_in);
 
@@ -448,7 +461,15 @@ CMutableTransaction QSBSpendBuilder::BuildSpendTx(
     // ========================================================================
     // Outputs
     // ========================================================================
-    CAmount dest_value = params.funding_amount - fee;
+    CAmount total_in = params.funding_amount + params.helper_amount;
+    if (fee > total_in) {
+        if (out_error) {
+            *out_error = "fee exceeds total input value: fee " + std::to_string(fee) +
+                         " > helper+qsb " + std::to_string(total_in);
+        }
+        return CMutableTransaction();
+    }
+    CAmount dest_value = total_in - fee;
 
     if (!omni_payload.empty()) {
         CTxOut op_return;

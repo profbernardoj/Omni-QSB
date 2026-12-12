@@ -9,6 +9,7 @@
 #include <amount.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
+#include <interfaces/wallet.h>
 #include <outputtype.h>
 #include <policy/feerate.h>
 #include <psbt.h>
@@ -19,6 +20,8 @@
 #include <util/string.h>
 #include <util/system.h>
 #include <validationinterface.h>
+
+#include <optional.h>
 #include <wallet/coinselection.h>
 #include <wallet/crypter.h>
 #include <wallet/scriptpubkeyman.h>
@@ -1296,14 +1299,16 @@ public:
      * @param[out] outError     Error message on failure
      * @return true on success
      */
-    bool CreateQSBSpendTx(const COutPoint& qsbOutpoint,
+    bool CreateQSBSpendTx(interfaces::Wallet* iWallet,
+                           const COutPoint& qsbOutpoint,
                            const CScript& destScript,
                            const std::vector<unsigned char>& omniPayload,
                            uint32_t locktime,
                            const std::vector<int>& r1_indices,
                            const std::vector<int>& r2_indices,
                            CMutableTransaction& outTx,
-                           std::string& outError);
+                           std::string& outError,
+                           const Optional<COutPoint>& helperOutpoint = boost::none);
 
 };
 

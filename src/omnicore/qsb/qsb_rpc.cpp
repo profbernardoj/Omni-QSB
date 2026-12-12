@@ -11,6 +11,7 @@
 #include <chainparams.h>
 #include <consensus/consensus.h>
 #include <core_io.h>
+#include <interfaces/wallet.h>
 #include <key_io.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
@@ -21,6 +22,8 @@
 #include <wallet/coincontrol.h>
 #include <wallet/rpcwallet.h>
 #include <wallet/wallet.h>
+
+#include <optional.h>
 
 #include <boost/variant/get.hpp>
 #include <univalue.h>
@@ -189,6 +192,8 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
             {"round2_indices", RPCArg::Type::ARR, RPCArg::Optional::NO, "Selected HORS indices for round 2",
                 {{"index", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "A HORS index"}}},
             {"omni_payload", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Optional Omni OP_RETURN payload (hex)"},
+            {"helper_txid", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED_NAMED_ARG, "Explicit helper UTXO txid (Config A input 0). Omit to auto-select from wallet"},
+            {"helper_vout", RPCArg::Type::NUM, RPCArg::Optional::OMITTED_NAMED_ARG, "Helper UTXO vout index (required if helper_txid is set)"},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -248,8 +253,27 @@ static UniValue createqsbspend(const JSONRPCRequest& request)
     CMutableTransaction tx;
     std::string error;
 
-    if (!pwallet->CreateQSBSpendTx(outpoint, destScript, omniPayload,
-                                    locktime, r1_indices, r2_indices, tx, error)) {
+    // Helper-UTXO selection runs against the wallet's live UTXO set, so build
+    // the interfaces::Wallet handle the same way the omni_funded_send RPCs do.
+    std::unique_ptr<interfaces::Wallet> qsbIWallet = interfaces::MakeWallet(wallet);
+
+    // Optional explicit helper outpoint (params 7/8: helper_txid, helper_vout)
+    Optional<COutPoint> helperOutpoint;
+    if (request.params.size() > 7 && !request.params[7].isNull()) {
+        if (request.params.size() <= 8 || request.params[8].isNull()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "helper_txid provided without helper_vout");
+        }
+        uint256 helperTxid = ParseHashV(request.params[7], "helper_txid");
+        int helperVout = request.params[8].get_int();
+        if (helperVout < 0) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "helper_vout must be >= 0");
+        }
+        helperOutpoint = COutPoint(helperTxid, (uint32_t)helperVout);
+    }
+
+    if (!pwallet->CreateQSBSpendTx(qsbIWallet.get(), outpoint, destScript, omniPayload,
+                                    locktime, r1_indices, r2_indices, tx, error,
+                                    helperOutpoint)) {
         throw JSONRPCError(RPC_MISC_ERROR, error);
     }
 

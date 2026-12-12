@@ -947,6 +947,8 @@ BOOST_AUTO_TEST_CASE(spend_builder_builds_valid_tx_structure)
     params.round2_indices = {0, 1};  // t2=2 for test config
     params.funding_outpoint = COutPoint(uint256S("abcd"), 0);
     params.funding_amount = 50000;
+    params.helper_outpoint = COutPoint(uint256S("feed"), 0);
+    params.helper_amount = 30000;
     
     CScript dest = CScript() << OP_DUP << OP_HASH160
                               << std::vector<unsigned char>(20, 0xaa)
@@ -961,11 +963,67 @@ BOOST_AUTO_TEST_CASE(spend_builder_builds_valid_tx_structure)
     
     // 2 inputs: helper + QSB
     BOOST_CHECK_EQUAL(tx.vin.size(), 2u);
+    BOOST_CHECK_EQUAL(tx.vin[0].prevout.hash, uint256S("feed"));
     BOOST_CHECK_EQUAL(tx.vin[1].prevout.hash, uint256S("abcd"));
-    
+    BOOST_CHECK(!tx.vin[0].prevout.IsNull());
+
     // 1 output (no Omni payload)
     BOOST_CHECK_EQUAL(tx.vout.size(), 1u);
-    BOOST_CHECK_EQUAL(tx.vout[0].nValue, 45000);  // 50000 - 5000 fee
+    BOOST_CHECK_EQUAL(tx.vout[0].nValue, 75000);  // (30000 helper + 50000) - 5000 fee
+}
+
+BOOST_AUTO_TEST_CASE(spend_builder_rejects_null_helper_outpoint)
+{
+    // A null helper outpoint builds a tx that cannot relay
+    // ("bad-txns-inputs-missingorspent"). BuildSpendTx must reject it with
+    // a clean error, not produce an unrelayable template.
+    QSBConfig config = QSBConfig::Test();
+    QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
+
+    QSBSpendParams params;
+    params.locktime = 12345;
+    params.round1_indices = {0, 1};
+    params.round2_indices = {0, 1};
+    params.funding_outpoint = COutPoint(uint256S("abcd"), 0);
+    params.funding_amount = 50000;
+    // helper_outpoint left null (default COutPoint)
+
+    CScript dest = CScript() << OP_DUP << OP_HASH160
+                              << std::vector<unsigned char>(20, 0xaa)
+                              << OP_EQUALVERIFY << OP_CHECKSIG;
+
+    std::string error;
+    CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
+        material, config, params, dest, {}, 5000, &error);
+
+    BOOST_CHECK(tx.vin.empty());
+    BOOST_CHECK(!error.empty());
+    BOOST_CHECK(error.find("helper_outpoint is null") != std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(spend_builder_rejects_fee_exceeding_total)
+{
+    QSBConfig config = QSBConfig::Test();
+    QSBScriptMaterial material = QSBScriptAssembler::GenerateMaterial(config, true);
+
+    QSBSpendParams params;
+    params.locktime = 12345;
+    params.round1_indices = {0, 1};
+    params.round2_indices = {0, 1};
+    params.funding_outpoint = COutPoint(uint256S("abcd"), 0);
+    params.funding_amount = 50000;
+    params.helper_outpoint = COutPoint(uint256S("feed"), 0);
+    params.helper_amount = 1000;
+
+    CScript dest = CScript() << OP_TRUE;
+
+    std::string error;
+    CMutableTransaction tx = QSBSpendBuilder::BuildSpendTx(
+        material, config, params, dest, {}, 100000, &error);
+
+    BOOST_CHECK(tx.vin.empty());
+    BOOST_CHECK(!error.empty());
+    BOOST_CHECK(error.find("fee exceeds total input") != std::string::npos);
 }
 
 BOOST_AUTO_TEST_CASE(spend_builder_builds_tx_with_omni_payload)
@@ -979,6 +1037,8 @@ BOOST_AUTO_TEST_CASE(spend_builder_builds_tx_with_omni_payload)
     params.round2_indices = {0, 1};
     params.funding_outpoint = COutPoint(uint256S("beef"), 1);
     params.funding_amount = 100000;
+    params.helper_outpoint = COutPoint(uint256S("feed"), 2);
+    params.helper_amount = 20000;
     
     CScript dest = CScript() << OP_TRUE;
     std::vector<unsigned char> omni = {'o','m','n','i'};
@@ -994,7 +1054,7 @@ BOOST_AUTO_TEST_CASE(spend_builder_builds_tx_with_omni_payload)
     BOOST_CHECK(tx.vout[0].scriptPubKey[0] == OP_RETURN);
     
     // Second output is destination with correct value
-    BOOST_CHECK_EQUAL(tx.vout[1].nValue, 99000);  // 100000 - 1000 fee
+    BOOST_CHECK_EQUAL(tx.vout[1].nValue, 119000);  // (20000 helper + 100000) - 1000 fee
 }
 
 BOOST_AUTO_TEST_CASE(spend_builder_script_sig_construction)
@@ -1197,6 +1257,8 @@ BOOST_AUTO_TEST_CASE(ec_recovery_build_spend_tx_populates_script_sig)
     params.round2_indices = {0, 1};
     params.funding_outpoint = COutPoint(uint256S("cafe"), 0);
     params.funding_amount = 50000;
+    params.helper_outpoint = COutPoint(uint256S("feed"), 0);
+    params.helper_amount = 20000;
     
     CScript dest = CScript() << OP_TRUE;
     
@@ -1290,6 +1352,8 @@ BOOST_AUTO_TEST_CASE(spender_synthetic_sig_fails_checksigverify_as_expected)
     params.round2_indices = {0, 1};
     params.funding_outpoint = COutPoint(funding.GetHash(), 0);
     params.funding_amount = 100000;
+    params.helper_outpoint = COutPoint(funding.GetHash(), 1);
+    params.helper_amount = 30000;
 
     CScript dest = CScript() << OP_TRUE;
     CMutableTransaction spend_tx = QSBSpendBuilder::BuildSpendTx(
@@ -1307,7 +1371,7 @@ BOOST_AUTO_TEST_CASE(spender_synthetic_sig_fails_checksigverify_as_expected)
 
     // One output (dest) — no Omni payload in this variant
     BOOST_CHECK_EQUAL(spend_tx.vout.size(), 1u);
-    BOOST_CHECK_EQUAL(spend_tx.vout[0].nValue, 95000);  // 100000 - 5000 fee
+    BOOST_CHECK_EQUAL(spend_tx.vout[0].nValue, 125000);  // (30000 helper + 100000) - 5000 fee
 
     // --- VerifyScript: expect CHECKSIGVERIFY failure (synthetic sigs) ---
     unsigned int flags = SCRIPT_VERIFY_NONE;
@@ -1357,15 +1421,12 @@ BOOST_AUTO_TEST_CASE(wallet_store_and_spend_material)
     std::string error;
 
     bool ok = qsb.CreateQSBSpendTx(
-        outpoint, dest, {}, 42, r1, r2, tx, error);
-    BOOST_CHECK_MESSAGE(ok, "CreateQSBSpendTx failed: " + error);
-
-    // Verify tx structure
-    BOOST_CHECK_EQUAL(tx.vin.size(), 2u);   // helper + QSB input
-    BOOST_CHECK_EQUAL(tx.nVersion, 1);
-    BOOST_CHECK_EQUAL(tx.nLockTime, 42u);
-    BOOST_CHECK_GT(tx.vout.size(), 0u);     // at least destination
-    BOOST_CHECK_GT(tx.vin[1].scriptSig.size(), 0u);  // EC recovery populated
+        nullptr, outpoint, dest, {}, 42, r1, r2, tx, error);
+    BOOST_CHECK_MESSAGE(!ok, "spend without wallet/helper must fail, not build an unrelayable tx");
+    BOOST_CHECK_MESSAGE(
+        error.find("helper UTXO") != std::string::npos,
+        "Error should reference the helper UTXO requirement, got: " + error);
+    BOOST_CHECK_EQUAL(tx.vin.size(), 0u);  // nothing built without a helper
 
     qsb.Shutdown();
 }
@@ -1393,12 +1454,12 @@ BOOST_AUTO_TEST_CASE(wallet_spend_with_omni_payload_rejected_by_precondition)
     std::string error;
 
     bool ok = qsb.CreateQSBSpendTx(
-        outpoint, dest, payload, 100, {0, 1}, {0, 1}, tx, error);
-    BOOST_CHECK_MESSAGE(!ok, "Omni-payload spend must be rejected (precondition)");
+        nullptr, outpoint, dest, payload, 100, {0, 1}, {0, 1}, tx, error);
+    BOOST_CHECK_MESSAGE(!ok, "spend must fail (no helper UTXO available without a wallet)");
     BOOST_CHECK_MESSAGE(
-        error.find("SIGHASH_SINGLE bug precondition") != std::string::npos,
-        "Error should name the SIGHASH_SINGLE precondition, got: " + error);
-    BOOST_CHECK_EQUAL(tx.vout.size(), 0u);  // nothing partially built
+        error.find("helper UTXO") != std::string::npos,
+        "Error should reference the helper UTXO requirement, got: " + error);
+    BOOST_CHECK_EQUAL(tx.vin.size(), 0u);  // nothing built
 
     qsb.Shutdown();
 }
@@ -1415,7 +1476,7 @@ BOOST_AUTO_TEST_CASE(wallet_spend_missing_material_fails)
 
     // No material stored for this outpoint → should fail
     bool ok = qsb.CreateQSBSpendTx(
-        outpoint, dest, {}, 42, {0, 1}, {0, 1}, tx, error);
+        nullptr, outpoint, dest, {}, 42, {0, 1}, {0, 1}, tx, error);
     BOOST_CHECK(!ok);
     BOOST_CHECK(!error.empty());
 
@@ -1440,13 +1501,13 @@ BOOST_AUTO_TEST_CASE(wallet_spend_wrong_index_count_fails)
 
     // Wrong number of round 1 indices (3 instead of 2)
     bool ok = qsb.CreateQSBSpendTx(
-        outpoint, dest, {}, 42, {0, 1, 2}, {0, 1}, tx, error);
+        nullptr, outpoint, dest, {}, 42, {0, 1, 2}, {0, 1}, tx, error);
     BOOST_CHECK(!ok);
     BOOST_CHECK(error.find("Round 1") != std::string::npos);
 
     // Wrong number of round 2 indices
     ok = qsb.CreateQSBSpendTx(
-        outpoint, dest, {}, 42, {0, 1}, {0}, tx, error);
+        nullptr, outpoint, dest, {}, 42, {0, 1}, {0}, tx, error);
     BOOST_CHECK(!ok);
     BOOST_CHECK(error.find("Round 2") != std::string::npos);
 

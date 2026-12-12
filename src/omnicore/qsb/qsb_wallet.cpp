@@ -12,7 +12,11 @@
 #include <bech32.h>
 #include <chainparams.h>
 #include <hash.h>
+#include <interfaces/wallet.h>
+#include <omnicore/walletutils.h>
+#include <optional.h>
 #include <uint256.h>
+#include <validation.h>
 
 #include <memory>
 
@@ -390,18 +394,24 @@ void QSBWallet::StoreMaterial(const COutPoint& outpoint,
     m_material_store[OutpointKey(outpoint)] = std::move(sm);
 }
 
-bool QSBWallet::CreateQSBSpendTx(const COutPoint& qsbOutpoint,
+bool QSBWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
+                                   const COutPoint& qsbOutpoint,
                                    const CScript& destScript,
                                    const std::vector<unsigned char>& omniPayload,
                                    uint32_t locktime,
                                    const std::vector<int>& r1_indices,
                                    const std::vector<int>& r2_indices,
                                    CMutableTransaction& outTx,
-                                   std::string& outError)
+                                   std::string& outError,
+                                   const Optional<COutPoint>& helperOutpoint)
 {
     if (!m_initialized) {
         outError = "QSB wallet not initialized";
         return false;
+    }
+    // The interfaces::Wallet handle is required for helper-UTXO selection.
+    if (iWallet) {
+        m_wallet = iWallet;
     }
 
     // Look up stored material
@@ -436,6 +446,30 @@ bool QSBWallet::CreateQSBSpendTx(const COutPoint& qsbOutpoint,
     params.funding_outpoint = qsbOutpoint;
     params.funding_amount = sm.amount;
 
+    // Resolve the helper input (Config A input index 0). Explicit caller
+    // selection wins; otherwise pick a real unspent wallet UTXO that is not
+    // the QSB output itself. The helper value contributes to the total input
+    // (the destination receives helper + QSB minus fee).
+    COutPoint helperPoint;
+    CAmount helperAmount = 0;
+    if (helperOutpoint != boost::none) {
+        helperPoint = helperOutpoint.get();
+        if (!GetUTXOValue(helperPoint, helperAmount)) {
+            outError = "helper outpoint not found or already spent: " + OutpointKey(helperPoint);
+            return false;
+        }
+        if (helperPoint == qsbOutpoint) {
+            outError = "helper outpoint must differ from the QSB outpoint";
+            return false;
+        }
+    } else if (!SelectHelperUTXO(qsbOutpoint, helperPoint, helperAmount)) {
+        outError = "no available helper UTXO in wallet: fund a P2PKH/P2SH-wrapped "
+                   "output or pass helper_txid/helper_vout explicitly";
+        return false;
+    }
+    params.helper_outpoint = helperPoint;
+    params.helper_amount = helperAmount;
+
     // Build the spending transaction
     std::string buildError;
     outTx = QSBSpendBuilder::BuildSpendTx(
@@ -448,5 +482,82 @@ bool QSBWallet::CreateQSBSpendTx(const COutPoint& qsbOutpoint,
         return false;
     }
 
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Helper-UTXO selection (Config A input index 0)
+// ---------------------------------------------------------------------------
+
+bool QSBWallet::SelectHelperUTXO(const COutPoint& qsbOutpoint, COutPoint& helperOut,
+                                 CAmount& helperAmount)
+{
+    if (!m_wallet) {
+        return false;
+    }
+
+    const int nHeight = ::ChainActive().Height();
+    std::map<uint256, interfaces::WalletTxStatus> tx_status;
+    const std::vector<interfaces::WalletTx> transactions = m_wallet->getWalletTxsDetails(tx_status);
+
+    // Deterministic choice: largest value wins. Skip the QSB outpoint itself,
+    // spent/locked outputs, and anything not spendable by this wallet.
+    CAmount best = 0;
+    for (const auto& wtx : transactions) {
+        if (!wtx.tx) continue;
+        const uint256& txid = wtx.tx->GetHash();
+
+        auto status = tx_status.find(txid);
+        if (status == tx_status.end() || !status->second.is_trusted) continue;
+        if (status->second.depth_in_main_chain == 0) {
+            LOCK(mempool.cs);
+            if (!mempool.exists(txid)) continue;
+        }
+        if (!wtx.available_credit) continue;
+
+        for (unsigned int n = 0; n < wtx.tx->vout.size(); ++n) {
+            const CTxOut& txOut = wtx.tx->vout[n];
+            if (COutPoint(txid, n) == qsbOutpoint) continue;
+            if (m_wallet->isSpent(txid, n)) continue;
+            if (m_wallet->isLockedCoin(COutPoint(txid, n))) continue;
+            if (m_wallet->txoutIsMine(txOut) != ISMINE_SPENDABLE) continue;
+
+            CTxDestination dest;
+            if (!mastercore::CheckInput(txOut, nHeight, dest)) continue;
+
+            if (txOut.nValue > best) {
+                best = txOut.nValue;
+                helperOut = COutPoint(txid, n);
+            }
+        }
+    }
+
+    if (best == 0) {
+        return false;
+    }
+    helperAmount = best;
+    return true;
+}
+
+bool QSBWallet::GetUTXOValue(const COutPoint& outpoint, CAmount& amount) const
+{
+    if (!m_wallet) return false;
+    if (m_wallet->isSpent(outpoint.hash, outpoint.n)) return false;
+    if (m_wallet->isLockedCoin(outpoint)) return false;
+
+    std::map<uint256, interfaces::WalletTxStatus> tx_status;
+    const std::vector<interfaces::WalletTx> transactions = m_wallet->getWalletTxsDetails(tx_status);
+    auto it = transactions.begin();
+    for (; it != transactions.end(); ++it) {
+        if (!it->tx) continue;
+        if (it->tx->GetHash() != outpoint.hash) continue;
+        break;
+    }
+    if (it == transactions.end() || outpoint.n >= it->tx->vout.size()) return false;
+
+    const CTxOut& txOut = it->tx->vout[outpoint.n];
+    if (m_wallet->txoutIsMine(txOut) != ISMINE_SPENDABLE) return false;
+
+    amount = txOut.nValue;
     return true;
 }

@@ -12,14 +12,20 @@
 #include <omnicore/qsb/qsb_spend_builder.h>
 
 #include <amount.h>
+#include <optional.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <uint256.h>
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+namespace interfaces {
+class Wallet;
+}
 
 /**
  * QSB Wallet Integration — Gateway to Morpheus Compute
@@ -254,18 +260,24 @@ public:
      * @param[in]  locktime     nLockTime from GPU pinning search
      * @param[in]  r1_indices   Round 1 selected HORS indices
      * @param[in]  r2_indices   Round 2 selected HORS indices
+     * @param[in]  helperOutpoint Optional explicit helper UTXO (Config A input 0).
+     *                            When absent, a real unspent wallet UTXO is selected
+     *                            automatically. A real helper is REQUIRED for a
+     *                            relayable spend.
      * @param[out] outTx        The constructed spending transaction
      * @param[out] outError     Error message on failure
      * @return true on success
      */
-    bool CreateQSBSpendTx(const COutPoint& qsbOutpoint,
+    bool CreateQSBSpendTx(interfaces::Wallet* iWallet,
+                           const COutPoint& qsbOutpoint,
                            const CScript& destScript,
                            const std::vector<unsigned char>& omniPayload,
                            uint32_t locktime,
                            const std::vector<int>& r1_indices,
                            const std::vector<int>& r2_indices,
                            CMutableTransaction& outTx,
-                           std::string& outError);
+                           std::string& outError,
+                           const Optional<COutPoint>& helperOutpoint = boost::none);
 
     /**
      * Stored material for a funded QSB outpoint.
@@ -281,6 +293,22 @@ private:
     std::unique_ptr<QSBPreGenPool> m_pool;
     std::unique_ptr<QSBMorpheusClient> m_client;
     std::unique_ptr<QSBLumerinTransport> m_transport;
+
+    //! Wallet interface for helper-UTXO selection (set via SetWalletInterface)
+    interfaces::Wallet* m_wallet = nullptr;
+
+    /** Select a real unspent wallet UTXO as the helper input (Config A input 0).
+     *  Skips the QSB outpoint itself. Returns false if none available. */
+    bool SelectHelperUTXO(const COutPoint& qsbOutpoint, COutPoint& helperOut,
+                          CAmount& helperAmount);
+
+    /** Look up the value of a UTXO available to this wallet (wallet-driven;
+     *  set from CWallet at construction/registration time). */
+    bool GetUTXOValue(const COutPoint& outpoint, CAmount& amount) const;
+
+    /** Provide the wallet interface used for helper-UTXO selection (set per
+     *  call by the RPC layer via CreateQSBSpendTx's iWallet argument). */
+    void SetWalletInterface(interfaces::Wallet* wallet) { m_wallet = wallet; }
 
     //! Material store: outpoint → stored material for spending
     //! Key: txid:vout as string for simplicity

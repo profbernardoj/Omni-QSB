@@ -4546,20 +4546,22 @@ bool CWallet::RegisterQSBFunding(const uint160& qsbId, const COutPoint& outpoint
     return static_cast<QSBWallet*>(m_qsbWallet)->RegisterFunding(qsbId, outpoint, amount);
 }
 
-bool CWallet::CreateQSBSpendTx(const COutPoint& qsbOutpoint,
+bool CWallet::CreateQSBSpendTx(interfaces::Wallet* iWallet,
+                                const COutPoint& qsbOutpoint,
                                 const CScript& destScript,
                                 const std::vector<unsigned char>& omniPayload,
                                 uint32_t locktime,
                                 const std::vector<int>& r1_indices,
                                 const std::vector<int>& r2_indices,
                                 CMutableTransaction& outTx,
-                                std::string& outError)
+                                std::string& outError,
+                                const Optional<COutPoint>& helperOutpoint)
 {
     if (!m_qsbWallet) {
         outError = "QSB not enabled on this wallet";
         return false;
     }
     return static_cast<QSBWallet*>(m_qsbWallet)->CreateQSBSpendTx(
-        qsbOutpoint, destScript, omniPayload, locktime,
-        r1_indices, r2_indices, outTx, outError);
+        iWallet, qsbOutpoint, destScript, omniPayload, locktime,
+        r1_indices, r2_indices, outTx, outError, helperOutpoint);
 }

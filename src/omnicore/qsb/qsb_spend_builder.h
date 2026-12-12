@@ -48,6 +48,14 @@ struct QSBSpendParams {
     std::vector<int> round2_indices;            //!< HORS indices for round 2 (t2 values)
     COutPoint funding_outpoint;                 //!< The QSB UTXO to spend
     CAmount funding_amount;                     //!< Value of the QSB UTXO in satoshis
+    //! Helper UTXO consumed at input index 0 (Config A layout). The helper
+    //! carries the OP_CHECKSIG that recovers the pinning key_nonce pubkey, so
+    //! it must be a real, unspent P2PKH/P2SH-of-P2PKH output owned by this
+    //! wallet. A null outpoint (all-zeros txid) builds an unrelayable template
+    //! ("bad-txns-inputs-missingorspent") and is rejected when require_real
+    //! helper selection is enabled upstream.
+    COutPoint helper_outpoint;
+    CAmount helper_amount;                      //!< Value of the helper UTXO in satoshis
 };
 
 //! Recovered EC material for one round (from sighash + ECDSA recovery)
